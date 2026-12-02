@@ -215,7 +215,6 @@ class TestMotionDict:
         restored = Motion.from_dict(self._through_json(motion))
 
         assert type(restored) is Motion
-        assert restored.imaging is imaging
         assert restored.displacements[0].dtype == np.int64
         np.testing.assert_array_equal(restored.displacements[0], motion.displacements[0])
         assert restored.displacements[1].shape == (0, 2, 2)

@@ -189,7 +189,7 @@ class TestEndToEnd:
 
         motion = compute_motion(imaging, method="normcorre", nonrigid=True, strides=(32, 32), overlaps=(16, 16))
         as_json = json.loads(json.dumps(motion.to_dict(), cls=SIJsonEncoder))
-        restored = Motion.from_dict(as_json, imaging=imaging)
+        restored = Motion.from_dict(as_json)
         assert type(restored) is NormcorreMotion
         np.testing.assert_array_equal(restored.displacements[0], motion.displacements[0])
         np.testing.assert_array_equal(restored.reference[0], motion.reference[0])
@@ -211,6 +211,18 @@ class TestEndToEnd:
             compute_motion(imaging, method="normcorre", badframes=np.zeros(60, bool))
         with pytest.raises(ValueError, match="shifts_opencv=True"):
             compute_motion(imaging, method="normcorre", gSig_filt=(3, 3), shifts_opencv=False)
+
+
+class TestSettingsValidation:
+    def test_fft_shifts_with_gsig_filt_are_rejected(self):
+        with pytest.raises(ValueError, match="shifts_opencv=True"):
+            nc.NormcorreRegistrationSettings(gSig_filt=(3, 3), shifts_opencv=False)
+        assert nc.NormcorreRegistrationSettings(gSig_filt=(3, 3)).gSig_filt == (3, 3)
+
+    def test_nonrigid_needs_a_deviation(self):
+        with pytest.raises(ValueError, match="max_nonrigid_shift > 0"):
+            nc.NormcorreRegistrationSettings(nonrigid=True, max_nonrigid_shift=0)
+        assert nc.NormcorreRegistrationSettings(nonrigid=False, max_nonrigid_shift=0).max_nonrigid_shift == 0
 
 
 REFERENCE = Path(__file__).parent / "data" / "caiman_reference.npz"
