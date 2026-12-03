@@ -189,7 +189,7 @@ class TestEndToEnd:
 
         motion = compute_motion(imaging, method="normcorre", nonrigid=True, strides=(32, 32), overlaps=(16, 16))
         as_json = json.loads(json.dumps(motion.to_dict(), cls=SIJsonEncoder))
-        restored = Motion.from_dict(as_json, imaging=imaging)
+        restored = Motion.from_dict(as_json)
         assert type(restored) is NormcorreMotion
         np.testing.assert_array_equal(restored.displacements[0], motion.displacements[0])
         np.testing.assert_array_equal(restored.reference[0], motion.reference[0])
