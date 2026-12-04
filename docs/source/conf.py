@@ -206,4 +206,6 @@ linkcheck_ignore = [
     "https://neuroinformatics.zulipchat.com/#narrow/channel/500681-photon-mosaic",
     "https://www.sciencedirect.com/science/article/pii/S089662731930889X",
     "https://api.photon-mosaic.org/*",
+    "https://mybinder.org/*",
+    "https://www.biorxiv.org/*",
 ]
