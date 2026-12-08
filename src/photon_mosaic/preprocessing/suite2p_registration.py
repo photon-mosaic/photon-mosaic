@@ -463,12 +463,14 @@ class Suite2PMotion(Motion):
         trims = settings.trim_frames_start + settings.trim_frames_end
         if trims and trims >= min(imaging.get_num_samples(segment_index=e) for e in range(n_epochs)):
             raise ValueError("trim_frames_start + trim_frames_end must be shorter than every epoch.")
-        # The reference samples every epoch's untrimmed frames, joined, as suite2p samples its binary of all files
-        lo, hi = settings.trim_frames_start, settings.trim_frames_end
-        untrimmed = [
-            frame_slice(imaging, lo, imaging.get_num_frames(epoch_index=e) - hi, epoch_index=e) for e in range(n_epochs)
+        # The reference is sampled from all epochs joined end to end, as suite2p samples its binary of all files,
+        # leaving out the frames trimmed at the start and end of each epoch
+        n_start, n_end = settings.trim_frames_start, settings.trim_frames_end
+        kept_per_epoch = [
+            frame_slice(imaging, n_start, imaging.get_num_frames(epoch_index=e) - n_end, epoch_index=e)
+            for e in range(n_epochs)
         ]
-        kept = concatenate_epochs(untrimmed)
+        kept = concatenate_epochs(kept_per_epoch)
         n_kept = kept.get_num_frames()
         for epoch_idx in range(n_epochs):
             n_frames = imaging.get_num_samples(segment_index=epoch_idx)
