@@ -67,6 +67,23 @@ def _make_shifted_imaging(num_frames, num_planes=1, height=16, width=16, shifts=
     return NumpyImaging(imaging_series=videos, sampling_frequency=sampling_frequency)
 
 
+def _capture_reference_samples(monkeypatch):
+    """Record the frames suite2p builds its reference from.
+
+    Returns an empty list. Each time compute_motion computes a reference (once per plane), the frames it
+    passes in are appended to that list, so after the call ``sampled_frames[0]`` holds plane 0's frames.
+    """
+    sampled_frames = []
+    wrapper = s2p._compute_reference_wrapper
+
+    def record_then_compute(frames, *args, **kwargs):
+        sampled_frames.append(frames)
+        return wrapper(frames, *args, **kwargs)
+
+    monkeypatch.setattr(s2p, "_compute_reference_wrapper", record_then_compute)
+    return sampled_frames
+
+
 class TestComputeMotionSettingsResolution:
     def test_none_settings_creates_defaults_from_kwargs(self):
         settings = None
@@ -209,17 +226,37 @@ class TestComputeMotionSuite2p:
             assert (RegisterSuite2PImaging(imaging, motion).epochs[0].get_series(0, 4).min() < 0) == (not clip)
 
     def test_trimmed_frames_keep_zero_shift_and_are_bad(self, monkeypatch):
-        samples = []
-        wrapper = s2p._compute_reference_wrapper
-        monkeypatch.setattr(
-            s2p, "_compute_reference_wrapper", lambda x, *a, **k: samples.append(x) or wrapper(x, *a, **k)
-        )
+        sampled_frames = _capture_reference_samples(monkeypatch)
         shifts = [[(1, 0), (0, 0), (1, 0), (0, 1), (1, 1), (0, 1)]]
         imaging = _make_shifted_imaging(6, height=12, width=12, shifts=shifts)
         motion = compute_motion(imaging, method="suite2p", nonrigid=False, trim_frames_start=1, trim_frames_end=2)
         assert not motion.displacements[0][[0, 4, 5]].any()
         assert motion.corrected_badframes[0][[0, 4, 5]].all()
-        np.testing.assert_array_equal(samples[0], imaging.get_series(1, 4)[..., 0])  # frames 1 to 3 only
+        np.testing.assert_array_equal(sampled_frames[0], imaging.get_series(1, 4)[..., 0])  # frames 1 to 3 only
+
+    def test_reference_draws_frames_from_every_epoch(self, monkeypatch):
+        sampled_frames = _capture_reference_samples(monkeypatch)
+        # three epochs whose frames all differ: the block moves every frame and is brighter in each later epoch
+        shifts = [(0, 0), (1, 0), (0, 1), (1, 1), (-1, 0), (0, -1)]
+        videos = [(e + 1) * _make_shifted_video(6, height=12, width=12, shifts=shifts) for e in range(3)]
+        imaging = NumpyImaging(imaging_series=videos, sampling_frequency=10.0)
+        compute_motion(imaging, method="suite2p", nonrigid=False, nimg_init=6)
+        expected_picks = np.arange(0, 18, 3)  # every third of the 18 frames joined: two from each epoch
+        expected_sampled_frames = np.concatenate(videos)[expected_picks, ..., 0]
+        np.testing.assert_array_equal(sampled_frames[0], expected_sampled_frames)
+
+    def test_single_epoch_reference_samples_evenly_spaced_frames(self, monkeypatch):
+        # scaled up so suite2p's int16 reference is not all zeros
+        video = 1000 * _make_shifted_video(20, height=12, width=12, shifts=[((i % 3) - 1, i % 2) for i in range(20)])
+        imaging = NumpyImaging(imaging_series=[video], sampling_frequency=10.0)
+        settings = Suite2pRegistrationSettings(nonrigid=False, nimg_init=7)
+        expected_frames_for_reference = video[np.linspace(0, 20, 8, dtype=int)[:-1], ..., 0]  # 7 evenly spaced
+        expected_reference, _ = s2p._compute_reference_wrapper(expected_frames_for_reference, settings)
+        sampled_frames = _capture_reference_samples(monkeypatch)
+        motion = compute_motion(imaging, method="suite2p", settings=settings)
+        np.testing.assert_array_equal(sampled_frames[0], expected_frames_for_reference)
+        assert expected_reference.any()
+        np.testing.assert_array_equal(motion.reference[0], expected_reference)
 
     def test_invalid_trims_and_outlier_settings_raise(self):
         imaging = _make_shifted_imaging((6, 3), height=12, width=12)
