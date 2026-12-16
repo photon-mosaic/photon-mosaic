@@ -9,16 +9,15 @@ from spikeinterface.core.job_tools import split_job_kwargs
 from spikeinterface.core.time_series import TimeSeries, TimeSeriesSegment
 from spikeinterface.core.time_series_tools import get_chunks
 
-# Conventional keys of `BaseImaging.geometry`; that property's docstring gives their meaning.
+# Conventional keys of `BaseImaging.geometry`, named as in roiextractors' `get_available_rois` entries;
+# that property's docstring gives their meaning.
 GEOMETRY_KEYS = (
-    "field_name",
-    "field_uuid",
-    "units",
+    "roi_index",
+    "name",
+    "uuid",
     "reference_frame",
-    "center_xy",
-    "size_xy",
-    "affine",
-    "microns_per_unit",
+    "center_xy_um",
+    "size_xy_um",
 )
 
 
@@ -102,8 +101,8 @@ class BaseImaging(BaseExtractor, TimeSeries):
         geometry = self.geometry
         if geometry is not None:
             header += (
-                f"\n  geometry: field_name={geometry.get('field_name')!r} center_xy={geometry.get('center_xy')} "
-                f"size_xy={geometry.get('size_xy')} units={geometry.get('units')!r}"
+                f"\n  geometry: name={geometry.get('name')!r} center_xy_um={geometry.get('center_xy_um')} "
+                f"size_xy_um={geometry.get('size_xy_um')}"
             )
         return header
 
@@ -174,19 +173,16 @@ class BaseImaging(BaseExtractor, TimeSeries):
         Conventional keys (``GEOMETRY_KEYS``), all optional. Any other key is stored too, but triggers a
         warning, to catch typos:
 
-        - ``field_name`` (str): name of the field; not guaranteed to be unique.
-        - ``field_uuid`` (str): unique identifier of the field.
-        - ``units`` (str): unit of the reference space, e.g. ``"scanner_degrees"`` or ``"um"``.
+        - ``roi_index`` (int): position of the field on the page of a multi-field acquisition, from 0.
+        - ``name`` (str): name of the field; not guaranteed to be unique.
+        - ``uuid`` (str): identifier of the field, unique within a file.
         - ``reference_frame`` (str): name of the reference space; placements are only comparable
           within the same frame.
-        - ``center_xy`` ([x, y]): center of the field, in ``units``.
-        - ``size_xy`` ([width, height]): extent of the field, in ``units``.
-        - ``affine`` (3x3 list of lists): maps the fractional position within the field ``(u, v)``
-          (0 to 1 along each axis) to the reference space, ``[x, y, 1] = affine @ [u, v, 1]``.
-          ``(0, 0)`` is the outer corner of pixel ``(row 0, column 0)``, ``(1, 1)`` the outer corner of
-          the last pixel; the center of pixel ``(row, column)`` lies at ``u = (column + 0.5) / width``,
-          ``v = (row + 0.5) / height``. Being fractional, it does not depend on the pixel resolution.
-        - ``microns_per_unit`` (float): scale from ``units`` to micrometers.
+        - ``center_xy_um`` ([x, y]): center of the field, in micrometers.
+        - ``size_xy_um`` ([width, height]): extent of the field, in micrometers.
+
+        The names follow the entries of roiextractors' ``get_available_rois``, so such an entry can be
+        stored unchanged.
 
         Returns
         -------

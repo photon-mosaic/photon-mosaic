@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 
@@ -238,14 +240,32 @@ def test_geometry_defaults_to_none():
     assert imaging.geometry is None
 
 
+GEOMETRY = {
+    "roi_index": 0,
+    "name": "A",
+    "uuid": "U",
+    "reference_frame": "scan_center",
+    "center_xy_um": [1.0, 2.0],
+    "size_xy_um": [3.0, 4.0],
+}
+
+
+def test_geometry_accepts_roiextractors_keys_without_warning():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        imaging.geometry = GEOMETRY
+
+    assert imaging.geometry == GEOMETRY
+
+
 def test_geometry_set_and_get():
     imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
-    geometry = {"units": "um", "center_xy": [1.0, 2.0], "size_xy": [3.0, 4.0]}
-    imaging.geometry = geometry
+    imaging.geometry = GEOMETRY
 
-    assert imaging.geometry == geometry
+    assert imaging.geometry == GEOMETRY
     # Placement shows up in the repr only when geometry is set.
-    assert "geometry" in repr(imaging)
+    assert "center_xy_um=[1.0, 2.0]" in repr(imaging)
 
     imaging.geometry = None
     assert imaging.geometry is None
@@ -254,19 +274,19 @@ def test_geometry_set_and_get():
 
 def test_geometry_converts_to_json_types():
     imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
-    imaging.geometry = {"center_xy": (1.0, 2.0), "affine": np.eye(3)}
+    imaging.geometry = {"center_xy_um": (1.0, 2.0), "size_xy_um": np.array([3.0, 4.0])}
 
     # Tuples and arrays are stored as lists, matching what a save / load round trip returns.
-    assert imaging.geometry == {"center_xy": [1.0, 2.0], "affine": np.eye(3).tolist()}
+    assert imaging.geometry == {"center_xy_um": [1.0, 2.0], "size_xy_um": [3.0, 4.0]}
 
 
 @pytest.mark.parametrize("format, name", [("binary", "imaging"), ("zarr", "imaging.zarr")])
 def test_geometry_survives_save_and_load(tmp_path, format, name):
     imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
-    imaging.geometry = {"center_xy": [1.0, 2.0], "units": "um"}
+    imaging.geometry = GEOMETRY
     imaging.save(format=format, folder=tmp_path / name)
 
-    assert load(tmp_path / name).geometry == {"center_xy": [1.0, 2.0], "units": "um"}
+    assert load(tmp_path / name).geometry == GEOMETRY
 
 
 def test_geometry_warns_on_unknown_key_but_stores_it():
