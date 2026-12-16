@@ -2,6 +2,8 @@
 
 import inspect
 import re
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 from roiextractors.extractorlist import imaging_extractor_dict
@@ -30,6 +32,45 @@ class _BaseROIExtractorImaging(BaseImaging):
 
         # imaging_name is fixed by the generated subclass, so it must not be re-passed on from_dict
         self._kwargs = kwargs
+
+        # Extractors that list their ROIs (in roiextractors 0.11: ScanImage multi-ROI) know where this field lies.
+        if hasattr(roi_extractor, "get_available_rois"):
+            # The extractor keeps the file it read the ROI list from (the first file of a series) as `file_path`.
+            entries = roi_extractor.get_available_rois(roi_extractor.file_path)
+            field_index = kwargs.get("roi_index") or 0
+            entry = next(entry for entry in entries if entry["roi_index"] == field_index)
+            # Geometry keys are named as in these entries; upstream centers are relative to the scan center.
+            self.geometry = {"reference_frame": "scanimage_scan_center", **entry}
+
+
+def read_scan_image_multi_roi_fields(file_path: str | Path, channel_name: str | None = None) -> list[BaseImaging]:
+    """Read every field of a ScanImage multi-ROI TIFF, each with its ``geometry`` filled.
+
+    The list can go straight into :func:`photon_mosaic.core.geometry_table`. Errors of roiextractors (not a
+    multi-ROI file, volumetric data, missing ``channel_name``) propagate.
+
+    Parameters
+    ----------
+    file_path : str | Path
+        The TIFF file; for a multi-file series, its first file.
+    channel_name : str | None
+        The channel to read; required only when the file has several channels.
+
+    Returns
+    -------
+    list[BaseImaging]
+        One generated ``ScanImageMultiROIImagingExtractor`` per enabled field, in page order (``roi_index`` 0, 1, ...).
+    """
+    # The generated wrapper class exists only once `photon_mosaic.extractors` has run its dynamic setup, which
+    # imports this module first; importing the package here, at call time, avoids that circular import.
+    import photon_mosaic.extractors
+
+    # Generated at import time, so static type checkers cannot see it.
+    field_class: Callable[..., BaseImaging] = photon_mosaic.extractors.ScanImageMultiROIImagingExtractor
+    entries = imaging_extractor_dict["ScanImageMultiROIImagingExtractor"].get_available_rois(file_path)
+    return [
+        field_class(file_path=file_path, channel_name=channel_name, roi_index=entry["roi_index"]) for entry in entries
+    ]
 
 
 class _BaseROIExtractorImagingEpoch(BaseImagingEpoch):
