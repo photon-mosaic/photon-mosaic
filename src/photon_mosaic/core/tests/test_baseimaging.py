@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from photon_mosaic.core import load
 from photon_mosaic.core.baseimaging import BaseImaging
 from photon_mosaic.core.generators import generate_random_imaging
 
@@ -257,6 +258,15 @@ def test_geometry_converts_to_json_types():
 
     # Tuples and arrays are stored as lists, matching what a save / load round trip returns.
     assert imaging.geometry == {"center_xy": [1.0, 2.0], "affine": np.eye(3).tolist()}
+
+
+@pytest.mark.parametrize("format, name", [("binary", "imaging"), ("zarr", "imaging.zarr")])
+def test_geometry_survives_save_and_load(tmp_path, format, name):
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    imaging.geometry = {"center_xy": [1.0, 2.0], "units": "um"}
+    imaging.save(format=format, folder=tmp_path / name)
+
+    assert load(tmp_path / name).geometry == {"center_xy": [1.0, 2.0], "units": "um"}
 
 
 def test_geometry_rejects_non_dict():
