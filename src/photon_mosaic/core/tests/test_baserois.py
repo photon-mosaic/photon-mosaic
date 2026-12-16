@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -7,7 +9,7 @@ from photon_mosaic.core.generators import generate_rois
 
 @pytest.fixture
 def make_rois_for_tests() -> tuple[BaseRois, dict]:
-    roi_kwargs = dict(
+    roi_kwargs: dict[str, Any] = dict(
         num_rois=3,
         height=50,
         width=50,
@@ -32,7 +34,7 @@ class MockImaging:
 
 @pytest.fixture
 def make_rois_for_tests_multiplane() -> tuple[BaseRois, dict]:
-    roi_kwargs = dict(
+    roi_kwargs: dict[str, Any] = dict(
         num_rois=3,
         height=50,
         width=50,
@@ -245,3 +247,16 @@ def test_register_imaging_multiplane_checks_plane_count(make_rois_for_tests_mult
     bad_imaging = MockImaging(roi_kwargs["sampling_frequency"], num_planes=roi_kwargs["num_planes"] - 1)
     with pytest.raises(AssertionError, match="different number of planes"):
         rois.register_imaging(bad_imaging)
+
+
+def test_segmentation_info(make_rois_for_tests):
+    rois, _ = make_rois_for_tests
+    assert rois.segmentation_info is None
+
+    rois.set_segmentation_info({"class": "Dummy"}, params_dict={"a": 1}, log_dict={"error": False})
+
+    assert rois.segmentation_info == {
+        "imaging": {"class": "Dummy"},
+        "params": {"a": 1},
+        "log": {"error": False},
+    }

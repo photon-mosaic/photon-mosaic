@@ -1,8 +1,11 @@
 from photon_mosaic.core import compute_motion
 
 from .basepreprocessor import BasePreprocessor, BasePreprocessorEpoch
-from .registration import RegisterImaging, RegisterImagingEpoch, RegistrationSettings, register_motion
+from .registration import RegisterImaging, RegisterImagingEpoch, RegistrationSettings, frame_correlations, register_motion
 from .suite2p_registration import RegisterSuite2PImagingEpoch
 from .suite2p_registration import RegisterSuite2PImaging
 from .suite2p_registration import Suite2pRegistrationSettings
 from .suite2p_registration import Suite2PMotion
+from .normcorre_registration import NormcorreRegistrationSettings
+from .normcorre_registration import NormcorreMotion
+from .normcorre_registration import RegisterNormcorreImagingEpoch

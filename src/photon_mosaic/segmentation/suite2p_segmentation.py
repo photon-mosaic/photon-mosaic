@@ -1,6 +1,7 @@
+import importlib.metadata
 import logging
 import time
-from typing import Any, Literal, Sequence
+from typing import Annotated, Any, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -10,25 +11,27 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from photon_mosaic.core import BaseImaging
 from photon_mosaic.extractors.suite2prois import Suite2pRois
 
+from .basesegmentation import BaseSegmentation, register_segmentation_class
+
 
 class Suite2pSegmentationSettings(BaseSettings):
     """Settings for Suite2P ROI detection."""
 
-    diameter: list[float] = Field(
+    diameter: list[Annotated[float, Field(ge=1)]] = Field(
         default=[12.0, 12.0],
-        description="Expected cell diameter in pixels [y, x]. 0 lets CellPose estimate it.",
+        description=(
+            "Expected cell diameter in pixels [y, x], each at least 1. Cellpose rescales the image by "
+            "30 / diameter, so [30, 30] runs Cellpose-SAM at its native scale, as when no diameter is "
+            "given; use the same value for y and x. Sourcery uses it to set its smoothing and neuropil scales."
+        ),
     )
     tau: float = Field(
         default=1.0,
         description="Timescale of the indicator (seconds). GCaMP6s ~1.5, GCaMP6f ~0.7.",
     )
-    fs: float = Field(
-        default=30.0,
-        description="Sampling frequency of the imaging data in Hz.",
-    )
     preclassify: float = Field(
         default=0.0,
-        description="Apply classifier before refinement with probability threshold. 0 disables.",
+        description="Apply classifier before refinement with probability threshold. 0 disables. Not used yet.",
     )
     device: str = Field(
         default="cpu",
@@ -60,165 +63,72 @@ class Suite2pSegmentationSettings(BaseSettings):
     )
     allow_overlap: bool = Field(
         default=False,
-        description="If False, overlapping pixels are discarded; if True, added to both ROIs.",
+        description="If False, overlapping pixels are discarded; if True, added to both ROIs. Not used yet.",
     )
     nbins: int = Field(
         default=5000,
         description="Number of bins for the activity histogram.",
     )
+    bin_size: int | None = Field(
+        default=None,
+        description=(
+            "Frames per bin. None uses max(1, n_frames // nbins, round(tau * fs)), where fs is the "
+            "imaging object's sampling frequency."
+        ),
+    )
     highpass_time: int = Field(
         default=100,
         description="Window size (frames) for temporal high-pass filter before detection.",
     )
-
-    model_config = SettingsConfigDict(
-        env_file=".env", env_prefix="SUITE2P_SEGMENTATION_", case_sensitive=False, extra="ignore"
+    block_size: list[int] = Field(default=[64, 64], description="Block size [y, x] for PCA denoising.")
+    npix_norm_min: float = Field(default=0.0, description="Remove ROIs with a soma smaller than this x the median.")
+    npix_norm_max: float = Field(default=100.0, description="Remove ROIs with a soma larger than this x the median.")
+    highpass_neuropil: int = Field(default=25, description="Sparsery: high-pass filter (pixels) removing neuropil.")
+    max_ROIs: int = Field(default=5000, description="Sparsery: maximum number of ROIs to detect.")
+    spatial_scale: int = Field(default=0, description="Sparsery: 0 estimates it; 1, 2, 3, 4 = 6, 12, 24, 48 pixels.")
+    active_percentile: float = Field(default=0.0, description="Sparsery: if > 0, this percentile is the threshold.")
+    connected: bool = Field(default=True, description="Sourcery: keep ROIs connected (False for dendrites).")
+    max_iterations: int = Field(default=20, description="Sourcery: maximum number of detection iterations.")
+    smooth_masks: bool = Field(default=False, description="Sourcery: smooth the ROI masks.")
+    cellpose_img: str = Field(
+        default="max_proj / meanImg", description="Cellpose: image to segment; also 'meanImg' or 'max_proj'."
     )
+    highpass_spatial: float = Field(default=0.0, description="Cellpose: high-pass sigma, x diameter; 0 disables it.")
+    flow_threshold: float = Field(default=0.4, description="Cellpose: flow error threshold.")
+    cellprob_threshold: float = Field(default=0.0, description="Cellpose: cell probability threshold.")
+    cellpose_params: dict[str, Any] | None = Field(default=None, description="Cellpose: extra arguments to model.eval.")
+    cellpose_model: str = Field(
+        default="cpsam", description="Must be 'cpsam': suite2p 1.1.0 ignores it and always loads cpsam."
+    )
+    chan2_threshold: float = Field(default=0.25, description="Must be 0.25: chan2 detection is not supported.")
+    cellpose_chan2: bool = Field(default=False, description="Must be False: chan2 detection is not supported.")
+    cellpose_params_chan2: dict[str, Any] | None = Field(default=None, description="Must be None: as cellpose_chan2.")
+
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="SUITE2P_SEGMENTATION_", case_sensitive=False)
 
     @field_validator("algorithm")
     @classmethod
     def lowercase_algorithm(cls, v: str) -> str:
         return v.lower()
 
-    def merged_with_suite2p_defaults(self) -> dict[str, Any]:
-        """Return suite2p's installed detection defaults overlaid with our overrides.
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls: Any, init_settings: Any, env_settings: Any, dotenv_settings: Any, file_secret_settings: Any
+    ) -> tuple[Any, ...]:
+        """Skip the keys of a shared ``.env`` that are not ours; a misspelt ``SUITE2P_SEGMENTATION_*`` still raises."""
+        prefix = str(cls.model_config.get("env_prefix", "")).lower()
 
-        Used to source per-algorithm sub-dicts (``sparsery_settings``,
-        ``sourcery_settings``, ``cellpose_settings``) without hard-coding them
-        and to forward ``denoise``/``highpass_time`` etc. to the inner calls.
-        """
-        from suite2p import default_settings  # noqa: PLC0415
+        def own_dotenv() -> dict[str, Any]:
+            return {k: v for k, v in dotenv_settings().items() if k in cls.model_fields or k.startswith(prefix)}
 
-        base: dict[str, Any] = dict(default_settings()["detection"])
-        base.update(
-            {
-                "algorithm": self.algorithm,
-                "denoise": self.denoise,
-                "threshold_scaling": self.threshold_scaling,
-                "max_overlap": self.max_overlap,
-                "soma_crop": self.soma_crop,
-                "allow_overlap": self.allow_overlap,
-                "nbins": self.nbins,
-                "highpass_time": self.highpass_time,
-            }
-        )
-        return base
+        return init_settings, env_settings, own_dotenv, file_secret_settings
 
 
-class Suite2pEpochSegmentations:
-    """Container of per-epoch :class:`Suite2pRois` results.
-
-    Returned by :func:`detect_rois_suite2p` when ``scope='per_epoch'`` so that
-    each epoch keeps its own ROI set, mirroring the per-epoch structure used by
-    motion correction.
-    """
-
-    def __init__(self, segmentations: dict[int, Suite2pRois]) -> None:
-        """Wrap an ``{epoch_index: rois}`` mapping.
-
-        Parameters
-        ----------
-        segmentations : dict[int, Suite2pRois]
-            One entry per processed epoch.
-        """
-        self._segmentations = dict(segmentations)
-        self.epoch_indices: list[int] = sorted(self._segmentations)
-
-    def __getitem__(self, epoch_index: int) -> Suite2pRois:
-        """Return the ROIs detected for ``epoch_index``."""
-        return self._segmentations[epoch_index]
-
-    def __iter__(self):
-        return iter(self.epoch_indices)
-
-    def __len__(self) -> int:
-        return len(self._segmentations)
-
-    def items(self):
-        """Iterate ``(epoch_index, rois)`` pairs in epoch order."""
-        return ((i, self._segmentations[i]) for i in self.epoch_indices)
-
-
-def _coerce_segmentation_settings(
-    settings: Suite2pSegmentationSettings | dict[str, Any] | None,
-) -> Suite2pSegmentationSettings:
-    """Normalize user-provided settings into a validated settings object."""
-    if settings is None:
-        return Suite2pSegmentationSettings()
-    if isinstance(settings, dict):
-        return Suite2pSegmentationSettings(**settings)
-    return settings
-
-
-def _resolve_ranges(
-    value: Sequence[int] | Sequence[Sequence[int]] | None,
-    n_epochs: int,
-    *,
-    default: Sequence[int],
-    label: str,
-) -> list[list[int]]:
-    """Expand a y/x range argument into one ``[lo, hi]`` per epoch.
-
-    Accepts ``None`` (use ``default`` for every epoch), a flat ``[lo, hi]``
-    pair (broadcast to every epoch), or a ``(n_epochs, 2)`` sequence with one
-    range per epoch.
-    """
-    if value is None:
-        return [list(default) for _ in range(n_epochs)]
-    arr = np.asarray(value)
-    if arr.ndim == 1:
-        if arr.shape[0] != 2:
-            raise ValueError(f"{label} must have length 2, got shape {arr.shape}")
-        return [arr.tolist() for _ in range(n_epochs)]
-    if arr.ndim == 2:
-        if arr.shape != (n_epochs, 2):
-            raise ValueError(f"{label} must have shape ({n_epochs}, 2), got {arr.shape}")
-        return [list(row) for row in arr.tolist()]
-    raise ValueError(f"{label} must be 1D or 2D, got ndim={arr.ndim}")
-
-
-def _resolve_badframes(
-    value: NDArray[np.bool_] | Sequence[NDArray[np.bool_] | None] | None,
-    n_epochs: int,
-    frame_counts: Sequence[int],
-) -> list[NDArray[np.bool_] | None]:
-    """Normalize a badframes argument into one boolean array (or None) per epoch.
-
-    Accepts ``None``, a single flat ``(total_frames,)`` boolean array (split
-    along ``frame_counts``), or a per-epoch sequence of per-epoch arrays.
-    """
-    if value is None:
-        return [None] * n_epochs
-
-    if isinstance(value, np.ndarray):
-        total = int(sum(frame_counts))
-        if value.shape[0] != total:
-            raise ValueError(f"badframes length {value.shape[0]} does not match total frame count {total}")
-        out: list[NDArray[np.bool_] | None] = []
-        offset = 0
-        for n in frame_counts:
-            out.append(np.asarray(value[offset : offset + n], dtype=bool))
-            offset += n
-        return out
-
-    if len(value) != n_epochs:
-        raise ValueError(f"badframes list length {len(value)} does not match number of epochs {n_epochs}")
-    out = []
-    for i, (b, n) in enumerate(zip(value, frame_counts)):
-        if b is None:
-            out.append(None)
-            continue
-        b_arr = np.asarray(b, dtype=bool)
-        if b_arr.shape[0] != n:
-            raise ValueError(f"badframes[{i}] length {b_arr.shape[0]} does not match epoch frame count {n}")
-        out.append(b_arr)
-    return out
+_UNSUPPORTED = ("cellpose_model", "chan2_threshold", "cellpose_chan2", "cellpose_params_chan2")
 
 
 def _read_plane_range(
     imaging: BaseImaging,
-    plane_index: int,
-    epoch_indices: Sequence[int],
     epoch_offsets: NDArray[np.int64],
     start: int,
     stop: int,
@@ -230,16 +140,15 @@ def _read_plane_range(
     the underlying epochs produce (no upcast).
     """
     chunks: list[NDArray] = []
-    for i, epoch_idx in enumerate(epoch_indices):
+    for i in range(imaging.get_num_epochs()):
         ep_lo = int(epoch_offsets[i])
         ep_hi = int(epoch_offsets[i + 1])
         if ep_hi <= start or ep_lo >= stop:
             continue
         local_start = max(0, start - ep_lo)
         local_end = min(ep_hi - ep_lo, stop - ep_lo)
-        frames = imaging.epochs[epoch_idx].get_series(local_start, local_end)
-        plane = frames[:, :, :, plane_index] if frames.ndim == 4 else frames
-        chunks.append(plane)
+        frames = imaging.get_series(start_frame=local_start, end_frame=local_end, epoch_index=i)
+        chunks.append(frames[:, :, :, 0])
     if len(chunks) == 1:
         return chunks[0]
     return np.concatenate(chunks, axis=0)
@@ -247,8 +156,6 @@ def _read_plane_range(
 
 def _stream_bin_movie(
     imaging: BaseImaging,
-    plane_index: int,
-    epoch_indices: Sequence[int],
     *,
     bin_size: int,
     yrange: Sequence[int],
@@ -256,13 +163,14 @@ def _stream_bin_movie(
     badframes: NDArray[np.bool_] | None,
     nbins: int,
 ) -> NDArray[np.float32]:
-    """Stream-bin one plane across the selected epochs.
+    """Stream-bin one plane across all epochs of ``imaging``.
 
     Mirrors :func:`suite2p.detection.detect.bin_movie` but pulls each batch
     via :func:`BaseImagingEpoch.get_series` instead of holding the full
     movie in memory. The only large array kept is the binned ``mov``.
     """
-    sizes = [int(imaging.get_num_samples(segment_index=i)) for i in epoch_indices]
+    n_epochs = imaging.get_num_epochs()
+    sizes = [int(imaging.get_num_frames(epoch_index=i)) for i in range(n_epochs)]
     epoch_offsets = np.cumsum([0, *sizes]).astype(np.int64)
     n_frames = int(epoch_offsets[-1])
 
@@ -289,7 +197,7 @@ def _stream_bin_movie(
     for raw_tstart in tstarts:
         tstart = int(raw_tstart)
         tend = min(tstart + batch_size, n_frames)
-        data = _read_plane_range(imaging, plane_index, epoch_indices, epoch_offsets, tstart, tend)
+        data = _read_plane_range(imaging, epoch_offsets, tstart, tend)
 
         good = good_frames[tstart:tend]
         if good.mean() > 0.5:
@@ -334,17 +242,16 @@ def _detect_rois_from_mov(
     from suite2p.detection import anatomical, sourcery, sparsedetect, utils  # noqa: PLC0415
     from suite2p.detection.stats import roi_stats  # noqa: PLC0415
 
-    s = cfg.merged_with_suite2p_defaults()
     device = torch.device(cfg.device)
     diameter = np.array(cfg.diameter, dtype=float)
 
-    if s.get("denoise", False):
+    if cfg.denoise:
         from suite2p.detection.denoise import pca_denoise  # noqa: PLC0415
 
-        mov = pca_denoise(mov, block_size=s["block_size"], n_comps_frac=0.5)
+        mov = pca_denoise(mov, block_size=cfg.block_size, n_comps_frac=0.5)
 
     meanImg = mov.mean(axis=0)
-    mov = utils.temporal_high_pass_filter(mov=mov, width=s["highpass_time"])
+    mov = utils.temporal_high_pass_filter(mov=mov, width=cfg.highpass_time)
     max_proj = mov.max(axis=0)
 
     use_cellpose = cfg.algorithm == "cellpose" and anatomical.CELLPOSE_INSTALLED
@@ -358,7 +265,11 @@ def _detect_rois_from_mov(
         _, raw_stat = anatomical.select_rois(
             meanImg,
             max_proj,
-            settings=s["cellpose_settings"],
+            settings={
+                "img": cfg.cellpose_img,
+                "params": cfg.cellpose_params,
+                **cfg.model_dump(include={"highpass_spatial", "flow_threshold", "cellprob_threshold"}),
+            },
             diameter=diameter,
             device=device,
         )
@@ -370,7 +281,7 @@ def _detect_rois_from_mov(
                 mov=mov,
                 sdmov=sdmov,
                 threshold_scaling=cfg.threshold_scaling,
-                **s["sparsery_settings"],
+                **cfg.model_dump(include={"highpass_neuropil", "spatial_scale", "max_ROIs", "active_percentile"}),
             )
         elif algo == "sourcery":
             _, raw_stat = sourcery.sourcery(
@@ -378,7 +289,7 @@ def _detect_rois_from_mov(
                 sdmov=sdmov,
                 diameter=diameter,
                 threshold_scaling=cfg.threshold_scaling,
-                **s["sourcery_settings"],
+                **cfg.model_dump(include={"connected", "max_iterations", "smooth_masks"}),
             )
         else:
             raise ValueError(f"unknown algorithm {cfg.algorithm!r}")
@@ -407,166 +318,89 @@ def _detect_rois_from_mov(
             diameter=diameter,
             max_overlap=cfg.max_overlap,
             do_soma_crop=cfg.soma_crop,
+            npix_norm_min=cfg.npix_norm_min,
+            npix_norm_max=cfg.npix_norm_max,
             median=use_cellpose,
         )
     )
 
 
-def _detect_segmentation(
-    imaging: BaseImaging,
-    epoch_indices: Sequence[int],
-    yrange: Sequence[int],
-    xrange: Sequence[int],
-    badframes: NDArray[np.bool_] | None,
-    cfg: Suite2pSegmentationSettings,
-) -> Suite2pRois:
-    """Bin and detect ROIs over a single contiguous span of epochs."""
-    H, W, n_planes = imaging.shape
+@register_segmentation_class
+class Suite2pSegmentation(BaseSegmentation):
+    """Suite2p ROI detection, streamed from the imaging object.
 
-    n_frames = int(sum(imaging.get_num_samples(segment_index=i) for i in epoch_indices))
-    bin_size = int(max(1, n_frames // cfg.nbins, np.round(cfg.tau * cfg.fs)))
+    Frames are pulled lazily via :func:`BaseImagingEpoch.get_series` and
+    stream-binned in place, so the full raw movie is never materialised.
+    Returns a :class:`Suite2pRois` holding every plane's suite2p ``stat``.
+    """
 
-    all_stats: list[dict[str, Any]] = []
-    plane_assignments: list[int] = []
+    method_name = "suite2p"
+    settings_class = Suite2pSegmentationSettings
 
-    for plane_index in range(n_planes):
-        logging.info(
-            "Suite2p detection — plane %d/%d (epochs %s)",
-            plane_index + 1,
-            n_planes,
-            list(epoch_indices),
+    @classmethod
+    def is_installed(cls) -> bool:
+        try:
+            import suite2p  # noqa: F401, PLC0415
+        except ImportError:
+            return False
+        return True
+
+    @classmethod
+    def get_method_version(cls) -> str:
+        return importlib.metadata.version("suite2p")
+
+    @classmethod
+    def run(
+        cls,
+        imaging: BaseImaging,
+        yrange: Sequence[int],
+        xrange: Sequence[int],
+        badframes: NDArray[np.bool_] | None,
+        settings: Suite2pSegmentationSettings,
+    ) -> Suite2pRois:
+        from suite2p.classification import builtin_classfile, classify  # noqa: PLC0415
+
+        if changed := [k for k in _UNSUPPORTED if getattr(settings, k) != cls.settings_class.model_fields[k].default]:
+            raise ValueError(f"Not supported, keep the default: {changed} (see each setting's description).")
+        H, W, n_planes = imaging.shape
+
+        n_epochs = imaging.get_num_epochs()
+        n_frames = int(imaging.get_total_frames())
+        bin_size = settings.bin_size or int(
+            max(1, n_frames // settings.nbins, np.round(settings.tau * imaging.sampling_frequency))
         )
+
+        logging.info("Suite2p detection — %d epochs", n_epochs)
         t0 = time.time()
 
         mov = _stream_bin_movie(
             imaging,
-            plane_index=plane_index,
-            epoch_indices=epoch_indices,
             bin_size=bin_size,
             yrange=yrange,
             xrange=xrange,
             badframes=badframes,
-            nbins=cfg.nbins,
+            nbins=settings.nbins,
         )
 
         stat = _detect_rois_from_mov(
             mov,
-            cfg=cfg,
+            cfg=settings,
             Ly=H,
             Lx=W,
             yrange=yrange,
             xrange=xrange,
         )
-
         logging.info("  found %d ROIs in %.1fs", len(stat), time.time() - t0)
-        all_stats.extend(stat)
-        plane_assignments.extend([plane_index] * len(stat))
 
-    rois = Suite2pRois.from_stat(
-        stats=all_stats,
-        shape=(H, W, n_planes),
-        sampling_frequency=imaging.sampling_frequency,
-        plane_assignments=np.array(plane_assignments, dtype=int),
-    )
-    rois.register_imaging(imaging)
-    return rois
-
-
-def detect_rois_suite2p(
-    imaging: BaseImaging,
-    yrange: Sequence[int] | Sequence[Sequence[int]] | None = None,
-    xrange: Sequence[int] | Sequence[Sequence[int]] | None = None,
-    badframes: NDArray[np.bool_] | Sequence[NDArray[np.bool_] | None] | None = None,
-    *,
-    scope: Literal["all_epochs", "per_epoch"] = "all_epochs",
-    epoch_indices: Sequence[int] | None = None,
-    settings: Suite2pSegmentationSettings | dict[str, Any] | None = None,
-) -> Suite2pRois | Suite2pEpochSegmentations:
-    """Detect ROIs using suite2p detection on a registered imaging object.
-
-    Honours the imaging Epoch model: ``scope='per_epoch'`` runs detection
-    independently per epoch and returns a :class:`Suite2pEpochSegmentations`,
-    while ``scope='all_epochs'`` (default) concatenates the selected epochs and
-    returns a single :class:`Suite2pRois`. Frames are pulled lazily via
-    :func:`BaseImagingEpoch.get_series` and stream-binned in place, so the full
-    raw movie is never materialised.
-
-    Parameters
-    ----------
-    imaging : BaseImaging
-        Motion-corrected imaging object.
-    yrange, xrange : sequence of int | sequence of sequence of int | None, optional
-        Valid pixel range ``[lo, hi]``. May be a single 1D pair (broadcast to
-        every epoch) or a 2D ``(n_epochs, 2)`` sequence with one pair per
-        epoch. ``None`` defaults to the full image extent. With
-        ``scope='all_epochs'`` per-epoch ranges must be uniform.
-    badframes : NDArray[bool] | sequence of NDArray[bool] | None, optional
-        Frames to exclude. May be a single flat ``(total_frames,)`` boolean
-        array or a per-epoch sequence (each shaped ``(n_frames_in_epoch,)``).
-    scope : {"all_epochs", "per_epoch"}, optional
-        ``"all_epochs"`` concatenates the selected epochs and returns one
-        :class:`Suite2pRois`. ``"per_epoch"`` runs detection per epoch and
-        returns a :class:`Suite2pEpochSegmentations`.
-    epoch_indices : sequence of int | None, optional
-        Epochs to include (in order). Defaults to all epochs of ``imaging``.
-    settings : Suite2pSegmentationSettings | dict | None, optional
-        Detection settings. Dicts are coerced into ``Suite2pSegmentationSettings``.
-
-    Returns
-    -------
-    Suite2pRois | Suite2pEpochSegmentations
-        Single ROI set when ``scope='all_epochs'``; one ROI set per epoch
-        otherwise.
-    """
-    cfg = _coerce_segmentation_settings(settings)
-    H, W, _ = imaging.shape
-
-    selected = list(range(imaging.get_num_epochs())) if epoch_indices is None else list(epoch_indices)
-    n_eps = len(selected)
-    frame_counts = [int(imaging.get_num_samples(segment_index=i)) for i in selected]
-
-    yranges = _resolve_ranges(yrange, n_eps, default=[0, H], label="yrange")
-    xranges = _resolve_ranges(xrange, n_eps, default=[0, W], label="xrange")
-    bf_per_ep = _resolve_badframes(badframes, n_eps, frame_counts)
-
-    if scope == "all_epochs":
-        if not all(yr == yranges[0] for yr in yranges):
-            raise ValueError(
-                "yrange differs across selected epochs; use scope='per_epoch' or pass a single uniform range."
-            )
-        if not all(xr == xranges[0] for xr in xranges):
-            raise ValueError(
-                "xrange differs across selected epochs; use scope='per_epoch' or pass a single uniform range."
-            )
-
-        if any(b is not None for b in bf_per_ep):
-            merged_bf: NDArray[np.bool_] | None = np.concatenate(
-                [b if b is not None else np.zeros(n, dtype=bool) for b, n in zip(bf_per_ep, frame_counts)],
-                axis=0,
-            )
-        else:
-            merged_bf = None
-
-        return _detect_segmentation(
-            imaging,
-            epoch_indices=selected,
-            yrange=yranges[0],
-            xrange=xranges[0],
-            badframes=merged_bf,
-            cfg=cfg,
+        rois = Suite2pRois.from_stat(
+            stats=stat,
+            shape=(H, W, n_planes),
+            sampling_frequency=imaging.sampling_frequency,
         )
+        if stat:  # classify reads stat[0]
+            iscell = classify(stat=np.array(stat, dtype=object), classfile=builtin_classfile)
+            # same properties Suite2pRois sets when loading iscell.npy from a suite2p folder
+            rois.set_property("iscell", iscell[:, 0] == 1)
+            rois.set_property("iscell_probability", iscell[:, 1])
 
-    if scope == "per_epoch":
-        results: dict[int, Suite2pRois] = {}
-        for i, ep_idx in enumerate(selected):
-            results[ep_idx] = _detect_segmentation(
-                imaging,
-                epoch_indices=[ep_idx],
-                yrange=yranges[i],
-                xrange=xranges[i],
-                badframes=bf_per_ep[i],
-                cfg=cfg,
-            )
-        return Suite2pEpochSegmentations(results)
-
-    raise ValueError(f"scope must be 'all_epochs' or 'per_epoch', got {scope!r}")
+        return rois

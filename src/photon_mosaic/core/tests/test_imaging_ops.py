@@ -3,16 +3,29 @@ import pytest
 
 from photon_mosaic.core.generators import generate_random_imaging
 from photon_mosaic.core.imaging_ops import (
+    AppendImaging,
+    ConcatenateImaging,
     FrameSliceImaging,
     SelectEpochImaging,
     SplitEpochAtFramesImaging,
     StackPlanesImaging,
+    append_imaging,
+    concatenate_epochs,
     frame_slice,
     split_epoch_at_frames,
     split_epochs,
+    split_imaging_by_epochs,
     stack_planes,
 )
+from photon_mosaic.core.numpyimaging import NumpyImaging
 from photon_mosaic.core.selectplanes import select_planes
+
+
+@pytest.fixture
+def imaging_with_plane_index_values():
+    """Return a three-plane imaging where each plane is filled with its index."""
+    data = np.broadcast_to(np.arange(3, dtype=np.float32), (20, 4, 5, 3)).copy()
+    return NumpyImaging(data, sampling_frequency=10.0)
 
 
 def test_split_epoch_with_single_index_returns_single_epoch_proxy():
@@ -38,6 +51,20 @@ def test_split_epoch_with_multiple_indices_preserves_order():
     assert split_imaging.epochs[1] is imaging.epochs[0]
 
 
+def test_split_imaging_by_epochs_returns_one_single_epoch_proxy_per_epoch():
+    imaging = generate_random_imaging(num_frames=(3, 5, 7), height=4, width=6, sampling_frequency=15.0, seed=1)
+
+    split_imagings = split_imaging_by_epochs(imaging)
+
+    assert isinstance(split_imagings, list)
+    assert len(split_imagings) == 3
+    for epoch_index, split_imaging in enumerate(split_imagings):
+        assert isinstance(split_imaging, SelectEpochImaging)
+        assert split_imaging.get_num_epochs() == 1
+        assert split_imaging.epochs[0] is imaging.epochs[epoch_index]
+        np.testing.assert_allclose(split_imaging.get_series(), imaging.get_series(epoch_index=epoch_index))
+
+
 def test_split_repeatly():
     imaging = generate_random_imaging(num_frames=(4, 6, 8, 10), height=5, width=7, sampling_frequency=20.0, seed=0)
 
@@ -56,6 +83,7 @@ def test_splitting_of_selected_planes_preserves_ids():
     parent_series = img.get_series(epoch_index=0)
 
     epoch0_planes23 = split_epochs(select_planes(img, plane_ids=[2, 3]), epoch_indices=0)
+    np.testing.assert_array_equal(epoch0_planes23.plane_ids, [2, 3])
     assert np.array_equal(epoch0_planes23.get_series(epoch_index=0), parent_series[..., [2, 3]])
 
 
@@ -105,6 +133,15 @@ def test_split_epoch_at_frames_validates_boundaries():
         _ = split_epoch_at_frames(imaging, 0, [5, 5])
     with pytest.raises(ValueError):
         _ = split_epoch_at_frames(imaging, 0, [5, 3])
+
+
+def test_split_epoch_at_frames_uses_selected_plane_data(imaging_with_plane_index_values):
+    selected = select_planes(imaging_with_plane_index_values, [2])
+
+    split = split_epoch_at_frames(selected, 0, [10])
+
+    np.testing.assert_array_equal(np.unique(split.get_series(epoch_index=0)), [2.0])
+    np.testing.assert_array_equal(split.plane_ids, [2])
 
 
 def test_frame_slice_returns_the_requested_frames():
@@ -164,6 +201,16 @@ def test_frame_slice_preserves_planes():
     np.testing.assert_array_equal(stub.get_series(plane_ids=[2]), full[3:7, ..., [2]])
 
 
+def test_frame_slice_of_selected_planes_keeps_data_and_plane_ids(imaging_with_plane_index_values):
+    selected = select_planes(imaging_with_plane_index_values, [2])
+
+    stub = frame_slice(selected, 0, 10)
+
+    np.testing.assert_array_equal(np.unique(stub.get_series()), [2.0])
+    np.testing.assert_array_equal(stub.plane_ids, [2])
+    np.testing.assert_array_equal(stub.get_series(plane_ids=[2]), stub.get_series())
+
+
 def test_frame_slice_is_lazy():
     """Construction must not pull any pixels out of the parent."""
     imaging = generate_random_imaging(num_frames=(20,), height=3, width=3, sampling_frequency=10.0, seed=45)
@@ -198,6 +245,97 @@ def test_frame_slice_refuses_to_guess_the_epoch():
     # a single-epoch parent is unambiguous, so it needs no epoch_index
     single = generate_random_imaging(num_frames=(6,), height=3, width=3, sampling_frequency=10.0, seed=49)
     np.testing.assert_array_equal(frame_slice(single, 1, 4).get_series(), single.get_series()[1:4])
+
+
+def test_concatenate_epochs_joins_all_epochs_into_one():
+    imaging = generate_random_imaging(num_frames=(4, 6, 8), height=3, width=5, sampling_frequency=10.0, seed=50)
+    full = np.concatenate([imaging.get_series(epoch_index=i) for i in range(3)], axis=0)
+
+    concatenated = concatenate_epochs(imaging)
+    direct = ConcatenateImaging(imaging)
+
+    assert isinstance(concatenated, ConcatenateImaging)
+    assert concatenated.get_num_epochs() == 1
+    assert concatenated.epochs[0].get_num_samples() == 18
+    np.testing.assert_array_equal(concatenated.get_series(), full)
+    np.testing.assert_array_equal(direct.get_series(), full)
+    np.testing.assert_array_equal(concatenated.get_series(start_frame=3, end_frame=12), full[3:12])
+    np.testing.assert_array_equal(concatenated.get_series(start_frame=5, end_frame=8), full[5:8])
+
+
+def test_concatenate_epochs_uses_selected_plane_data_and_ids(imaging_with_plane_index_values):
+    first = imaging_with_plane_index_values.get_series()[:10]
+    second = first + 3
+    selected = select_planes(NumpyImaging([first, second], sampling_frequency=10.0), [2])
+
+    concatenated = concatenate_epochs(selected)
+
+    np.testing.assert_array_equal(np.unique(concatenated.get_series()), [2.0, 5.0])
+    np.testing.assert_array_equal(concatenated.plane_ids, [2])
+
+
+def test_append_imaging_uses_selected_plane_data(imaging_with_plane_index_values):
+    selected = select_planes(imaging_with_plane_index_values, [2])
+
+    appended = append_imaging([selected, selected])
+
+    np.testing.assert_array_equal(np.unique(appended.get_series(epoch_index=0)), [2.0])
+    np.testing.assert_array_equal(np.unique(appended.get_series(epoch_index=1)), [2.0])
+    np.testing.assert_array_equal(appended.plane_ids, [2])
+
+
+def test_concatenate_epochs_joins_epochs_from_multiple_imagings():
+    imaging_a = generate_random_imaging(num_frames=(4, 6), height=3, width=5, sampling_frequency=10.0, seed=58)
+    imaging_b = generate_random_imaging(num_frames=(7, 3), height=3, width=5, sampling_frequency=10.0, seed=59)
+    epochs = [
+        imaging.get_series(epoch_index=epoch_index)
+        for imaging in (imaging_a, imaging_b)
+        for epoch_index in range(imaging.get_num_epochs())
+    ]
+    full = np.concatenate(epochs, axis=0)
+
+    concatenated = concatenate_epochs([imaging_a, imaging_b])
+
+    assert concatenated.get_num_epochs() == 1
+    assert concatenated.epochs[0].get_num_samples() == 20
+    np.testing.assert_array_equal(concatenated.get_series(), full)
+    np.testing.assert_array_equal(concatenated.get_series(start_frame=8, end_frame=15), full[8:15])
+
+
+def test_append_imaging_orders_epochs_from_list():
+    a = generate_random_imaging(num_frames=(4, 6), height=3, width=5, sampling_frequency=10.0, seed=51)
+    b = generate_random_imaging(num_frames=(7,), height=3, width=5, sampling_frequency=10.0, seed=52)
+    c = generate_random_imaging(num_frames=(2, 3), height=3, width=5, sampling_frequency=10.0, seed=53)
+
+    appended = append_imaging([a, b, c])
+
+    assert isinstance(appended, AppendImaging)
+    assert appended.get_num_epochs() == 5
+    np.testing.assert_array_equal(appended.get_series(epoch_index=1), a.get_series(epoch_index=1))
+    np.testing.assert_array_equal(appended.get_series(epoch_index=2), b.get_series(epoch_index=0))
+    np.testing.assert_array_equal(appended.get_series(epoch_index=3), c.get_series(epoch_index=0))
+    np.testing.assert_array_equal(appended.get_series(epoch_index=4), c.get_series(epoch_index=1))
+
+
+def test_append_imaging_rejects_mismatched_inputs():
+    a = generate_random_imaging(num_frames=(4,), height=3, width=5, sampling_frequency=10.0, seed=53)
+    wrong_shape = generate_random_imaging(num_frames=(4,), height=4, width=5, sampling_frequency=10.0, seed=54)
+    wrong_fs = generate_random_imaging(num_frames=(4,), height=3, width=5, sampling_frequency=20.0, seed=55)
+
+    with pytest.raises(ValueError):
+        _ = append_imaging([a, wrong_shape])
+    with pytest.raises(ValueError):
+        _ = append_imaging([a, wrong_fs])
+
+
+def test_append_imaging_requires_a_list_of_at_least_two_objects():
+    a = generate_random_imaging(num_frames=(4,), height=3, width=5, sampling_frequency=10.0, seed=56)
+    b = generate_random_imaging(num_frames=(4,), height=3, width=5, sampling_frequency=10.0, seed=57)
+
+    with pytest.raises(TypeError, match="list"):
+        _ = append_imaging((a, b))
+    with pytest.raises(ValueError, match="at least two"):
+        _ = append_imaging([a])
 
 
 def test_frame_slice_round_trips_through_a_dict():
@@ -268,6 +406,16 @@ def test_stack_multi_plane_objects_and_plane_selection():
     assert sel.shape == (7, 5, 6, 2)
     np.testing.assert_array_equal(sel[..., 0], a.get_series()[..., 1])
     np.testing.assert_array_equal(sel[..., 1], b.get_series()[..., 1])
+
+
+def test_stack_planes_uses_selected_plane_data(imaging_with_plane_index_values):
+    selected = select_planes(imaging_with_plane_index_values, [2])
+
+    stacked = stack_planes(selected, selected)
+
+    result = stacked.get_series()
+    assert result.shape == (20, 4, 5, 2)
+    np.testing.assert_array_equal(np.unique(result), [2.0])
 
 
 def test_stack_preserves_requested_plane_order():

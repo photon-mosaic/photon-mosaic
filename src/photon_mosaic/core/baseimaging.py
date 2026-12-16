@@ -20,13 +20,22 @@ class BaseImaging(BaseExtractor, TimeSeries):
     The `_main_ids` attribute is used here for multi-plane imaging objects.
     """
 
-    def __init__(self, sampling_frequency: float, shape: tuple | list | ArrayLike, dtype: DTypeLike):
+    def __init__(
+        self,
+        sampling_frequency: float,
+        shape: tuple | list | ArrayLike,
+        dtype: DTypeLike,
+        plane_ids: ArrayLike | None = None,
+    ):
         # Should we allow users to provide 2D shape (H, W) for single plane imaging?
         if len(shape) == 2:
             shape = (shape[0], shape[1], 1)
         assert len(shape) == 3, "Shape must be a tuple/list/array of length 3 (height, width, planes)"
         num_planes = shape[2]
-        BaseExtractor.__init__(self, range(0, num_planes))
+        if plane_ids is None:
+            plane_ids = range(0, num_planes)
+        assert len(plane_ids) == num_planes, "Number of plane_ids must match the number of planes in the shape"
+        BaseExtractor.__init__(self, plane_ids)
         TimeSeries.__init__(self)
         self._sampling_frequency = float(sampling_frequency)
         self._shape = tuple(shape)  # Image is intended as a volume (H, W, planes)
@@ -505,9 +514,9 @@ class BaseImaging(BaseExtractor, TimeSeries):
                     For cloud storage locations, this should not be None (in case of default values, use an empty dict)
                 - dtype: np.dtype or None, default: None
                     The dtype to use for the video datasets. If None, the imaging's dtype is used
-                - compressor: numcodecs.Codec or None, default: None
+                - compressors: zarr.abc.codec.Codec or None, default: None
                     Global compressor. If None, Blosc-zstd, level 5, with bit shuffle is used
-                - filters: list[numcodecs.Codec] or None, default: None
+                - filters: list[zarr.abc.codec.Codec] or None, default: None
                     Global filters for zarr (global)
                 - compressor_by_dataset: dict or None, default: None
                     Optional compressor per dataset:

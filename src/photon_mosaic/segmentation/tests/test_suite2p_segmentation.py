@@ -1,11 +1,12 @@
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
-from photon_mosaic.core import NumpyImaging
+from photon_mosaic.core import NumpyImaging, load, split_imaging_by_epochs
+from photon_mosaic.core.generators import generate_imaging_with_rois
 from photon_mosaic.extractors import Suite2pRois
 from photon_mosaic.segmentation import (
-    Suite2pEpochSegmentations,
-    detect_rois_suite2p,
+    run_segmentation,
 )
 from photon_mosaic.segmentation import suite2p_segmentation as seg
 
@@ -13,7 +14,7 @@ from photon_mosaic.segmentation import suite2p_segmentation as seg
 def _install_fake_inner(monkeypatch):
     """Mock the streaming binner and the algorithm dispatcher.
 
-    Returns ``(bin_calls, detect_calls)`` so tests can assert which epochs,
+    Returns ``(bin_calls, detect_calls)`` so tests can assert which frames,
     ranges, and badframes the public API forwarded to each layer.
     """
     bin_calls: list[dict] = []
@@ -21,8 +22,6 @@ def _install_fake_inner(monkeypatch):
 
     def fake_stream_bin_movie(
         imaging,
-        plane_index,
-        epoch_indices,
         *,
         bin_size,
         yrange,
@@ -32,8 +31,7 @@ def _install_fake_inner(monkeypatch):
     ):
         bin_calls.append(
             {
-                "plane_index": plane_index,
-                "epoch_indices": list(epoch_indices),
+                "num_frames": imaging.get_total_frames(),
                 "yrange": list(yrange),
                 "xrange": list(xrange),
                 "badframes": None if badframes is None else np.array(badframes, copy=True),
@@ -41,7 +39,7 @@ def _install_fake_inner(monkeypatch):
                 "nbins": nbins,
             }
         )
-        n = sum(imaging.get_num_samples(segment_index=i) for i in epoch_indices)
+        n = imaging.get_total_frames()
         Lyc = yrange[1] - yrange[0]
         Lxc = xrange[1] - xrange[0]
         return np.zeros((n, Lyc, Lxc), dtype=np.float32)
@@ -63,6 +61,9 @@ def _install_fake_inner(monkeypatch):
                 "xpix": np.array([1]),
                 "lam": np.array([1.0]),
                 "npix": 1,
+                # fields suite2p's roi_stats computes and its cell classifier reads
+                "npix_norm": 1.0,
+                "compact": 1.0,
             }
         ]
 
@@ -78,11 +79,11 @@ def _make_test_imaging():
 
 
 # ---------------------------------------------------------------------------
-# detect_rois_suite2p
+# run_segmentation(method="suite2p")
 # ---------------------------------------------------------------------------
 
 
-class TestDetectRoisSuite2p:
+class TestRunSuite2p:
     @pytest.fixture()
     def imaging(self):
         return _make_test_imaging()
@@ -91,13 +92,13 @@ class TestDetectRoisSuite2p:
     def fake_inner(self, monkeypatch):
         return _install_fake_inner(monkeypatch)
 
-    def test_all_epochs_concatenates_selected_epochs(self, imaging, fake_inner):
+    def test_concatenates_all_epochs(self, imaging, fake_inner, tmp_path):
         bin_calls, detect_calls = fake_inner
-        rois = detect_rois_suite2p(imaging, scope="all_epochs")
+        rois = run_segmentation(imaging, method="suite2p", folder=tmp_path / "seg")
 
         assert isinstance(rois, Suite2pRois)
         assert len(bin_calls) == 1
-        assert bin_calls[0]["epoch_indices"] == [0, 1]
+        assert bin_calls[0]["num_frames"] == 5
         assert bin_calls[0]["yrange"] == [0, 4]
         assert bin_calls[0]["xrange"] == [0, 5]
         assert bin_calls[0]["badframes"] is None
@@ -105,39 +106,113 @@ class TestDetectRoisSuite2p:
         assert detect_calls[0]["mov_shape"] == (5, 4, 5)
         assert rois.get_num_rois() == 1
 
-    def test_per_epoch_returns_container(self, imaging, fake_inner):
+    def test_split_epochs_returns_one_rois_per_epoch(self, imaging, fake_inner, tmp_path):
         bin_calls, detect_calls = fake_inner
-        rois_by_epoch = detect_rois_suite2p(
-            imaging,
-            scope="per_epoch",
-            badframes=[np.array([False, True]), np.array([True, False, False])],
-        )
+        rois_by_epoch = [
+            run_segmentation(epoch, method="suite2p", folder=None) for epoch in split_imaging_by_epochs(imaging)
+        ]
 
-        assert isinstance(rois_by_epoch, Suite2pEpochSegmentations)
-        assert rois_by_epoch.epoch_indices == [0, 1]
-        assert isinstance(rois_by_epoch[0], Suite2pRois)
-        assert isinstance(rois_by_epoch[1], Suite2pRois)
-        assert len(bin_calls) == 2
-        assert bin_calls[0]["epoch_indices"] == [0]
-        assert bin_calls[1]["epoch_indices"] == [1]
-        np.testing.assert_array_equal(bin_calls[0]["badframes"], np.array([False, True]))
-        np.testing.assert_array_equal(bin_calls[1]["badframes"], np.array([True, False, False]))
+        assert all(isinstance(rois, Suite2pRois) for rois in rois_by_epoch)
+        assert [call["num_frames"] for call in bin_calls] == [2, 3]
         assert detect_calls[0]["mov_shape"] == (2, 4, 5)
         assert detect_calls[1]["mov_shape"] == (3, 4, 5)
 
-    def test_all_epochs_rejects_mismatched_epoch_ranges(self, imaging, fake_inner):
-        with pytest.raises(ValueError, match="yrange differs across selected epochs"):
-            detect_rois_suite2p(imaging, scope="all_epochs", yrange=[[0, 4], [1, 4]])
+    def test_output_folder_round_trip(self, imaging, fake_inner, tmp_path):
+        folder = tmp_path / "seg"
+        rois = run_segmentation(imaging, method="suite2p", folder=folder)
 
-    def test_all_epochs_accepts_per_epoch_badframes(self, imaging, fake_inner):
+        assert isinstance(rois, Suite2pRois)
+        reloaded = load(folder / "rois")
+        np.testing.assert_array_equal(reloaded.get_roi_image_masks().todense(), rois.get_roi_image_masks().todense())
+        # suite2p's scalar stat fields are saved as ROI properties
+        np.testing.assert_array_equal(reloaded.get_property("npix"), rois.get_property("npix"))
+        # cell classifier output, under the names Suite2pRois uses when loading iscell.npy
+        assert rois.get_property("iscell").dtype == bool
+        for key in ("iscell", "iscell_probability"):
+            np.testing.assert_array_equal(reloaded.get_property(key), rois.get_property(key))
+
+    def test_rejects_multi_plane_imaging(self, fake_inner):
+        two_planes = NumpyImaging([np.ones((3, 4, 5, 2), dtype=np.float32)], sampling_frequency=7.0)
+        with pytest.raises(ValueError, match="does not support multi-plane imaging"):
+            run_segmentation(two_planes, method="suite2p", folder=None)
+
+    def test_all_epochs_rejects_mismatched_epoch_ranges(self, imaging, fake_inner, tmp_path):
+        with pytest.raises(ValueError, match="yrange differs across epochs"):
+            run_segmentation(imaging, method="suite2p", folder=tmp_path / "seg", yrange=[[0, 4], [1, 4]])
+
+    def test_all_epochs_accepts_per_epoch_badframes(self, imaging, fake_inner, tmp_path):
         bin_calls, _ = fake_inner
-        detect_rois_suite2p(
+        run_segmentation(
             imaging,
-            scope="all_epochs",
+            method="suite2p",
+            folder=tmp_path / "seg",
             badframes=[np.array([False, True]), np.array([True, False, False])],
         )
 
         np.testing.assert_array_equal(bin_calls[0]["badframes"], np.array([False, True, True, False, False]))
+
+    def test_bin_size_setting_is_used(self, imaging, fake_inner):
+        bin_calls, _ = fake_inner
+        run_segmentation(imaging, method="suite2p", folder=None, bin_size=2)
+        assert bin_calls[0]["bin_size"] == 2
+
+    def test_bin_size_follows_the_imaging_sampling_frequency(self, imaging, fake_inner):
+        # tau defaults to 1.0 s, so an unset bin_size is round(tau * fs) frames
+        bin_calls, _ = fake_inner
+        run_segmentation(imaging, method="suite2p", folder=None)
+        assert imaging.sampling_frequency == 7.0
+        assert bin_calls[0]["bin_size"] == 7
+
+        faster = NumpyImaging([np.ones((5, 4, 5, 1), dtype=np.float32)], sampling_frequency=21.0)
+        run_segmentation(faster, method="suite2p", folder=None, tau=2.0)
+        assert bin_calls[1]["bin_size"] == 42
+
+    def test_fs_is_not_a_setting(self, imaging, fake_inner):
+        # the rate comes from the imaging object; a stale fs cannot override it
+        with pytest.raises(ValueError, match="fs"):
+            run_segmentation(imaging, method="suite2p", folder=None, fs=30.0)
+
+    def test_unsupported_setting_raises(self, imaging, fake_inner):
+        with pytest.raises(ValueError, match="Not supported"):
+            run_segmentation(imaging, method="suite2p", folder=None, chan2_threshold=0.5)
+
+
+class TestRunSuite2pUnmocked:
+    """Run suite2p's own detection end-to-end (no mocks)."""
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def imaging(cls):
+        # 10 ROIs; the other run tests mock _detect_rois_from_mov
+        return generate_imaging_with_rois(
+            num_frames=300,
+            height=64,
+            width=64,
+            num_rois=10,
+            radius_range=(4, 6),
+            decay_time=2.0,
+            event_rate=1.0,
+            seed=0,
+        )[1]
+
+    def test_sparsery_with_defaults(self, imaging, tmp_path):
+        assert run_segmentation(imaging, method="suite2p", folder=tmp_path / "seg").get_num_rois() > 0
+
+    def test_max_rois_reaches_sparsery(self, imaging):
+        assert 0 < run_segmentation(imaging, method="suite2p", folder=None, max_ROIs=3).get_num_rois() <= 3
+
+    def test_npix_norm_max_reaches_roi_stats(self, imaging):
+        rois = run_segmentation(imaging, method="suite2p", folder=None, npix_norm_max=1.0)
+        assert (rois.get_property("npix_norm") <= 1.0).all()
+
+    def test_cellpose_rejects_zero_diameter(self):
+        # suite2p 1.x has no diameter=0 auto-estimate; it crashes inside roi_detect.
+        _, imaging, _ = generate_imaging_with_rois(
+            num_frames=300, height=64, width=64, num_rois=10, radius_range=(4, 6), seed=0
+        )
+
+        with pytest.raises(ValidationError, match="diameter"):
+            run_segmentation(imaging, method="suite2p", settings={"algorithm": "cellpose", "diameter": [0, 0]})
 
 
 # ---------------------------------------------------------------------------
@@ -155,8 +230,6 @@ class TestStreamBinMovie:
 
         mov = seg._stream_bin_movie(
             imaging,
-            plane_index=0,
-            epoch_indices=[0, 1],
             bin_size=1,
             yrange=[0, 4],
             xrange=[0, 5],
@@ -173,8 +246,6 @@ class TestStreamBinMovie:
 
         mov = seg._stream_bin_movie(
             imaging,
-            plane_index=0,
-            epoch_indices=[0],
             bin_size=1,
             yrange=[1, 3],
             xrange=[2, 4],
@@ -191,13 +262,27 @@ class TestStreamBinMovie:
 # ---------------------------------------------------------------------------
 
 
-class TestMergedDefaults:
-    def test_overlays_overrides_on_suite2p_defaults(self):
-        cfg = seg.Suite2pSegmentationSettings(algorithm="sourcery", threshold_scaling=2.5)
-        merged = cfg.merged_with_suite2p_defaults()
-        assert merged["algorithm"] == "sourcery"
-        assert merged["threshold_scaling"] == 2.5
-        # Suite2p-only sub-dicts come through untouched
-        assert "sparsery_settings" in merged
-        assert "sourcery_settings" in merged
-        assert "cellpose_settings" in merged
+class TestSettings:
+    def test_env_and_dotenv_reach_settings(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("SUITE2P_SEGMENTATION_SPATIAL_SCALE", "1")
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text("UNRELATED_KEY=1\nSUITE2P_SEGMENTATION_MAX_ROIS=7\n")  # a shared .env
+        settings = seg.Suite2pSegmentationSettings()
+        assert (settings.spatial_scale, settings.max_ROIs) == (1, 7)
+        (tmp_path / ".env").write_text("SUITE2P_SEGMENTATION_MAX_ROI=7\n")  # misspelt
+        with pytest.raises(ValidationError):
+            seg.Suite2pSegmentationSettings()
+
+    def test_unknown_name_raises(self):
+        with pytest.raises(ValidationError):
+            seg.Suite2pSegmentationSettings(sparsery_settings={"spatial_scale": 1})
+
+
+class TestDiameter:
+    def test_accepts_diameter_of_at_least_one(self):
+        assert seg.Suite2pSegmentationSettings(diameter=[1, 12]).diameter == [1.0, 12.0]
+
+    @pytest.mark.parametrize("diameter", [[0, 0], [0, 12], [12, -1]])
+    def test_rejects_diameter_below_one(self, diameter):
+        with pytest.raises(ValidationError, match="greater than or equal to 1"):
+            seg.Suite2pSegmentationSettings(diameter=diameter)

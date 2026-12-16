@@ -5,13 +5,18 @@ from .binaryrois import BinaryFolderRois, BinaryRois
 from .generators import generate_fluorescence, generate_imaging_with_rois, generate_random_imaging, generate_rois
 from .geometry import geometry_table
 from .imaging_ops import (
+    AppendImaging,
+    ConcatenateImaging,
     FrameSliceImaging,
     SelectEpochImaging,
     SplitEpochAtFramesImaging,
     StackPlanesImaging,
+    append_imaging,
+    concatenate_epochs,
     frame_slice,
     split_epoch_at_frames,
     split_epochs,
+    split_imaging_by_epochs,
     stack_planes,
 )
 from .loading import load

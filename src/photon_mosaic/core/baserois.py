@@ -64,6 +64,17 @@ class BaseRois(BaseExtractor):
         """
         return self._imaging
 
+    @property
+    def segmentation_info(self):
+        if "__segmentation_info__" in self.get_annotation_keys():
+            return self.get_annotation("__segmentation_info__")
+        else:
+            return None
+
+    def set_segmentation_info(self, imaging_dict, params_dict, log_dict):
+        segmentation_info = dict(imaging=imaging_dict, params=params_dict, log=log_dict)
+        self.annotate(__segmentation_info__=segmentation_info)
+
     def has_imaging(self) -> bool:
         """Check if an imaging is registered.
 
@@ -259,9 +270,9 @@ class BaseRois(BaseExtractor):
                     Storage options for zarr `store`. E.g., if "s3://" or "gcs://" they can
                     provide authentication methods, etc.
                     For cloud storage locations, this should not be None (in case of default values, use an empty dict)
-                - compressor: numcodecs.Codec or None, default: None
+                - compressors: zarr.abc.codec.Codec or None, default: None
                     Compressor for the ROI mask datasets. If None, zarr's default is used
-                - filters: list[numcodecs.Codec] or None, default: None
+                - filters: list[zarr.abc.codec.Codec] or None, default: None
                     Filters for the ROI mask datasets
                 - chunks: tuple or None, default: None
                     Chunk shape for the ROI mask datasets. If None, an automatic per-ROI
