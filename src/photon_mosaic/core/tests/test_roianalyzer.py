@@ -323,12 +323,12 @@ def test_imaging_geometry_survives_reload(rois, imaging, tmp_dir, format, name):
     # Geometry set on a lazy imaging only, so reload must take it from the analyzer's stored imaging,
     # not from the parent's folder on disk.
     lazy_imaging = FrameSliceImaging(imaging.save(folder=tmp_dir / "imaging"), start_frame=0, end_frame=50)
-    lazy_imaging.geometry = {"center_xy": [1.0, 2.0], "units": "um"}
+    lazy_imaging.geometry = {"name": "A", "center_xy_um": [1.0, 2.0]}
     create_roi_analyzer(rois, lazy_imaging, format=format, folder=tmp_dir / name)
 
     loaded = load_roi_analyzer(tmp_dir / name)
 
-    assert loaded.imaging.geometry == {"center_xy": [1.0, 2.0], "units": "um"}
+    assert loaded.imaging.geometry == {"name": "A", "center_xy_um": [1.0, 2.0]}
 
 
 # ---------------------------------------------------------------------------
