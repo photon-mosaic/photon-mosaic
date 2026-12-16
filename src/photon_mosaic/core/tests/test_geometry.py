@@ -62,4 +62,3 @@ def test_geometry_table_expected_columns():
         "size_y_um",
     ]
     assert list(rows[0]) == expected_columns
-
