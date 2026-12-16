@@ -3,8 +3,8 @@
 Multi-field (e.g. mesoscope) acquisitions attach a lateral-placement dictionary to each field's
 :class:`BaseImaging` via its :attr:`~photon_mosaic.core.baseimaging.BaseImaging.geometry` attribute
 (see that property for the conventional keys). This module reads across a collection of such fields:
-:func:`geometry_table` tabulates their placement. Geometry *validation* (checking a geometry dict's
-keys, types and array shapes) is intended to live here too and will be added alongside.
+:func:`geometry_table` tabulates their placement. The setter only warns on unknown keys; checking value
+types and array shapes is intended to live here and will be added alongside.
 """
 
 from __future__ import annotations

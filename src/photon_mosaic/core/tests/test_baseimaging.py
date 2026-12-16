@@ -269,6 +269,15 @@ def test_geometry_survives_save_and_load(tmp_path, format, name):
     assert load(tmp_path / name).geometry == {"center_xy": [1.0, 2.0], "units": "um"}
 
 
+def test_geometry_warns_on_unknown_key_but_stores_it():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    with pytest.warns(UserWarning, match="cnter_xy"):
+        imaging.geometry = {"cnter_xy": [1.0, 2.0]}
+
+    # The dict stays free-form: the typo is flagged, not rejected.
+    assert imaging.geometry == {"cnter_xy": [1.0, 2.0]}
+
+
 def test_geometry_rejects_non_dict():
     imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
     with pytest.raises(TypeError, match="geometry must be a dict or None"):

@@ -1,3 +1,4 @@
+import warnings
 from math import prod
 
 import numpy as np
@@ -7,6 +8,18 @@ from spikeinterface.core.core_tools import check_json, convert_bytes_to_str, con
 from spikeinterface.core.job_tools import split_job_kwargs
 from spikeinterface.core.time_series import TimeSeries, TimeSeriesSegment
 from spikeinterface.core.time_series_tools import get_chunks
+
+# Conventional keys of `BaseImaging.geometry`; that property's docstring gives their meaning.
+GEOMETRY_KEYS = (
+    "field_name",
+    "field_uuid",
+    "units",
+    "reference_frame",
+    "center_xy",
+    "size_xy",
+    "affine",
+    "microns_per_unit",
+)
 
 
 class BaseImaging(BaseExtractor, TimeSeries):
@@ -158,7 +171,8 @@ class BaseImaging(BaseExtractor, TimeSeries):
         instead.
 
         Coordinates are ``(x, y)``: x runs along the columns (width), y along the rows (height).
-        Conventional keys, all optional:
+        Conventional keys (``GEOMETRY_KEYS``), all optional. Any other key is stored too, but triggers a
+        warning, to catch typos:
 
         - ``field_name`` (str): name of the field; not guaranteed to be unique.
         - ``field_uuid`` (str): unique identifier of the field.
@@ -183,11 +197,18 @@ class BaseImaging(BaseExtractor, TimeSeries):
 
     @geometry.setter
     def geometry(self, value: dict | None) -> None:
-        """Set the geometry dictionary (stored as the ``"geometry"`` annotation); accepts a dict or None."""
+        """Set the geometry dictionary (stored as the ``"geometry"`` annotation); accepts a dict or None.
+
+        Warns, without rejecting, on keys outside ``GEOMETRY_KEYS``.
+        """
         if value is not None and not isinstance(value, dict):
             raise TypeError(f"geometry must be a dict or None, got {type(value).__name__}")
-        # Convert to JSON types now, so a non-serializable value fails here rather than at save time.
         if value is not None:
+            # Keys stay free-form, so a typo is flagged rather than rejected.
+            unknown_keys = [key for key in value if key not in GEOMETRY_KEYS]
+            if unknown_keys:
+                warnings.warn(f"Unknown geometry key(s) {unknown_keys}; conventional keys are {list(GEOMETRY_KEYS)}")
+            # Convert to JSON types now, so a non-serializable value fails here rather than at save time.
             value = check_json(value)
         self.set_annotation("geometry", value, overwrite=True)
 
