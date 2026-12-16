@@ -2,6 +2,9 @@
 
 import inspect
 import re
+import warnings
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 from roiextractors.extractorlist import imaging_extractor_dict
@@ -30,6 +33,66 @@ class _BaseROIExtractorImaging(BaseImaging):
 
         # imaging_name is fixed by the generated subclass, so it must not be re-passed on from_dict
         self._kwargs = kwargs
+
+        # Extractors that list their ROIs (in roiextractors 0.11: ScanImage multi-ROI) know where this field lies.
+        if hasattr(roi_extractor, "get_available_rois"):
+            # The extractor keeps the file it read the ROI list from (the first file of a series) as `file_path`.
+            entries = roi_extractor.get_available_rois(roi_extractor.file_path)
+            field_index = kwargs.get("roi_index") or 0
+            entry = next(entry for entry in entries if entry["roi_index"] == field_index)
+            self.geometry = _geometry_from_roi_entry(entry)
+            # The text names no field, so Python's default filter shows it once per session, not once per field.
+            warnings.warn(
+                "ScanImage multi-ROI fields have no affine: roiextractors does not provide the scanfield affine."
+            )
+
+
+def _geometry_from_roi_entry(entry: dict) -> dict:
+    """Map one entry of roiextractors' ``get_available_rois`` to a ``BaseImaging.geometry`` dict.
+
+    The entry's center and size are in micrometers, relative to the center of the scan. Values the entry does
+    not hold are stored as None.
+    """
+    return {
+        "field_name": entry["name"],
+        "field_uuid": entry["uuid"],
+        "units": "um",
+        "reference_frame": "scanimage_scan_center",
+        "center_xy": entry["center_xy_um"],
+        "size_xy": entry["size_xy_um"],
+        "microns_per_unit": 1.0,
+        "affine": None,
+    }
+
+
+def read_scan_image_multi_roi_fields(file_path: str | Path, channel_name: str | None = None) -> list[BaseImaging]:
+    """Read every field of a ScanImage multi-ROI TIFF, each with its ``geometry`` filled.
+
+    The list can go straight into :func:`photon_mosaic.core.geometry_table`. Errors of roiextractors (not a
+    multi-ROI file, volumetric data, missing ``channel_name``) propagate.
+
+    Parameters
+    ----------
+    file_path : str | Path
+        The TIFF file; for a multi-file series, its first file.
+    channel_name : str | None
+        The channel to read; required only when the file has several channels.
+
+    Returns
+    -------
+    list[BaseImaging]
+        One generated ``ScanImageMultiROIImagingExtractor`` per enabled field, in page order (``roi_index`` 0, 1, ...).
+    """
+    # The generated wrapper class exists only once `photon_mosaic.extractors` has run its dynamic setup, which
+    # imports this module first; importing the package here, at call time, avoids that circular import.
+    import photon_mosaic.extractors
+
+    # Generated at import time, so static type checkers cannot see it.
+    field_class: Callable[..., BaseImaging] = photon_mosaic.extractors.ScanImageMultiROIImagingExtractor
+    entries = imaging_extractor_dict["ScanImageMultiROIImagingExtractor"].get_available_rois(file_path)
+    return [
+        field_class(file_path=file_path, channel_name=channel_name, roi_index=entry["roi_index"]) for entry in entries
+    ]
 
 
 class _BaseROIExtractorImagingEpoch(BaseImagingEpoch):

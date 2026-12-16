@@ -2,12 +2,17 @@ import re
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 
-from photon_mosaic.core import BaseImaging
+import photon_mosaic.extractors as extractors_module
+from photon_mosaic.core import BaseImaging, geometry_table
+from photon_mosaic.core.tests.test_geometry import _rows
+from photon_mosaic.extractors import ScanImageMultiROIImagingExtractor
 from photon_mosaic.extractors.roiextractors import (
     _BaseROIExtractorImaging,
     _BaseROIExtractorImagingEpoch,
     get_classes_and_functions_to_import,
+    read_scan_image_multi_roi_fields,
 )
 
 # --------------- Helpers ---------------
@@ -21,6 +26,8 @@ def _make_mock_imaging_extractor(num_samples=100, shape=(64, 64), sampling_frequ
     mock.get_sampling_frequency.return_value = sampling_frequency
     mock.get_series.return_value = np.random.default_rng(0).random((num_samples, *shape))
     mock.get_dtype.return_value = np.dtype("float64")
+    # A bare MagicMock has every attribute; most extractors do not list ROIs, so neither does this mock.
+    del mock.get_available_rois
     return mock
 
 
@@ -144,3 +151,140 @@ def test_dynamic_class_round_trips_through_dict(tmp_path):
 
     assert type(loaded) is type(imaging)
     np.testing.assert_array_equal(loaded.get_series(), imaging.get_series())
+
+
+# --------------- geometry from get_available_rois ---------------
+
+# Shaped like roiextractors 0.11.0 `get_available_rois` output on a real mesoscope file; names can repeat.
+ROI_ENTRIES = [
+    {
+        "roi_index": 0,
+        "name": "ROI 7",
+        "uuid": "AEF0E4BD9382753E",
+        "center_xy_um": (-1468.2285714, -127.232142855),
+        "size_xy_um": (699.975, 699.975),
+    },
+    {
+        "roi_index": 1,
+        "name": "ROI 3",
+        "uuid": "F30594C7CA58209F",
+        "center_xy_um": (1118.30357145, -578.1250000499999),
+        "size_xy_um": (699.975, 699.975),
+    },
+    {
+        "roi_index": 2,
+        "name": "ROI 3",
+        "uuid": "AEF4579E650B8C92",
+        "center_xy_um": (1064.7321429, -1278.10000005),
+        "size_xy_um": (699.975, 699.975),
+    },
+]
+
+
+@pytest.fixture
+def multiroi_upstream():
+    """Patch the roiextractors lookup with a mock multi-ROI class whose instances and class list ROI_ENTRIES."""
+    extractor = _make_mock_imaging_extractor()
+    extractor.file_path = "/fake/first_file.tif"
+    upstream = MagicMock(return_value=extractor)
+    # `get_available_rois` is a static method upstream: the class and its instances share it.
+    upstream.get_available_rois = extractor.get_available_rois = MagicMock(return_value=ROI_ENTRIES)
+    lookup = {"ScanImageMultiROIImagingExtractor": upstream}
+    with patch("photon_mosaic.extractors.roiextractors.imaging_extractor_dict", lookup):
+        yield upstream
+
+
+def test_geometry_filled_from_matching_roi_entry(multiroi_upstream):
+    imaging = ScanImageMultiROIImagingExtractor(file_path="/fake/first_file.tif", roi_index=1)
+
+    assert imaging.geometry == {
+        "field_name": "ROI 3",
+        "field_uuid": "F30594C7CA58209F",
+        "units": "um",
+        "reference_frame": "scanimage_scan_center",
+        "center_xy": [1118.30357145, -578.1250000499999],
+        "size_xy": [699.975, 699.975],
+        "microns_per_unit": 1.0,
+        "affine": None,
+    }
+
+
+def test_geometry_without_roi_index_on_single_roi_file_uses_first_entry(multiroi_upstream):
+    multiroi_upstream.get_available_rois.return_value = ROI_ENTRIES[:1]
+
+    imaging = ScanImageMultiROIImagingExtractor(file_path="/fake/first_file.tif")
+
+    assert imaging.geometry["field_name"] == "ROI 7"
+
+
+def test_geometry_missing_uuid_stored_as_none(multiroi_upstream):
+    # ScanImage 2018a and earlier record no ROI UUID.
+    multiroi_upstream.get_available_rois.return_value = [{**ROI_ENTRIES[0], "uuid": None}]
+
+    imaging = ScanImageMultiROIImagingExtractor(file_path="/fake/first_file.tif", roi_index=0)
+
+    assert imaging.geometry["field_uuid"] is None
+
+
+def test_geometry_roi_list_read_from_file_the_extractor_keeps(multiroi_upstream):
+    ScanImageMultiROIImagingExtractor(file_paths=["/fake/first_file.tif", "/fake/second_file.tif"], roi_index=0)
+
+    multiroi_upstream.get_available_rois.assert_called_once_with("/fake/first_file.tif")
+
+
+def test_geometry_warns_about_missing_affine_with_same_text_for_every_field(multiroi_upstream):
+    with pytest.warns(UserWarning, match="affine") as records:
+        ScanImageMultiROIImagingExtractor(file_path="/fake/first_file.tif", roi_index=0)
+        ScanImageMultiROIImagingExtractor(file_path="/fake/first_file.tif", roi_index=1)
+
+    # Identical text lets Python's default filter show the warning once per session.
+    assert len({str(record.message) for record in records if "affine" in str(record.message)}) == 1
+
+
+def test_geometry_rebuilt_after_round_trip_through_dict(multiroi_upstream):
+    imaging = ScanImageMultiROIImagingExtractor(file_path="/fake/first_file.tif", roi_index=1)
+
+    loaded = BaseImaging.from_dict(imaging.to_dict())
+
+    assert type(loaded) is ScanImageMultiROIImagingExtractor
+    assert loaded.geometry == imaging.geometry
+
+
+@patch("photon_mosaic.extractors.roiextractors.imaging_extractor_dict")
+def test_extractor_without_roi_list_keeps_geometry_none_and_does_not_warn(mock_dict, recwarn):
+    mock_dict.__getitem__ = MagicMock(return_value=MagicMock(return_value=_make_mock_imaging_extractor()))
+
+    imaging = _BaseROIExtractorImaging(imaging_name="TestExtractor", file_path="/fake/path.tif")
+
+    assert imaging.geometry is None
+    assert not [record for record in recwarn if "affine" in str(record.message)]
+
+
+# --------------- read_scan_image_multi_roi_fields ---------------
+
+
+def test_read_fields_builds_one_field_per_roi_entry_in_order(multiroi_upstream):
+    fields = read_scan_image_multi_roi_fields("/fake/first_file.tif", channel_name="Channel 1")
+
+    # Names repeat within a file ("ROI 3" twice), so order is checked by uuid too.
+    assert [field.geometry["field_name"] for field in fields] == ["ROI 7", "ROI 3", "ROI 3"]
+    assert [field.geometry["field_uuid"] for field in fields] == [entry["uuid"] for entry in ROI_ENTRIES]
+    assert [(call.kwargs["channel_name"], call.kwargs["roi_index"]) for call in multiroi_upstream.call_args_list] == [
+        ("Channel 1", 0),
+        ("Channel 1", 1),
+        ("Channel 1", 2),
+    ]
+
+
+def test_read_fields_output_tabulates_with_geometry_table(multiroi_upstream):
+    rows = _rows(geometry_table(read_scan_image_multi_roi_fields("/fake/first_file.tif")))
+
+    expected_center_x = [entry["center_xy_um"][0] for entry in ROI_ENTRIES]
+    assert [row["center_x"] for row in rows] == expected_center_x
+    # microns_per_unit = 1.0, so the micron columns repeat the micrometer values.
+    assert [row["center_x_um"] for row in rows] == expected_center_x
+
+
+def test_package_exports_read_fields():
+    assert extractors_module.read_scan_image_multi_roi_fields is read_scan_image_multi_roi_fields
+    assert "read_scan_image_multi_roi_fields" in extractors_module.__all__

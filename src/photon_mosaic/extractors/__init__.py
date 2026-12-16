@@ -1,9 +1,11 @@
+from .roiextractors import read_scan_image_multi_roi_fields
 from .suite2prois import Suite2pRois, read_suite2p_rois
 
 # Build __all__ to include all exports
 __all__ = [
     "Suite2pRois",
     "read_suite2p_rois",
+    "read_scan_image_multi_roi_fields",
 ]
 
 from typing import Any
