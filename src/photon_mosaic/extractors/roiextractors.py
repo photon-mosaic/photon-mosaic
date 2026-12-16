@@ -2,7 +2,6 @@
 
 import inspect
 import re
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -40,29 +39,8 @@ class _BaseROIExtractorImaging(BaseImaging):
             entries = roi_extractor.get_available_rois(roi_extractor.file_path)
             field_index = kwargs.get("roi_index") or 0
             entry = next(entry for entry in entries if entry["roi_index"] == field_index)
-            self.geometry = _geometry_from_roi_entry(entry)
-            # The text names no field, so Python's default filter shows it once per session, not once per field.
-            warnings.warn(
-                "ScanImage multi-ROI fields have no affine: roiextractors does not provide the scanfield affine."
-            )
-
-
-def _geometry_from_roi_entry(entry: dict) -> dict:
-    """Map one entry of roiextractors' ``get_available_rois`` to a ``BaseImaging.geometry`` dict.
-
-    The entry's center and size are in micrometers, relative to the center of the scan. Values the entry does
-    not hold are stored as None.
-    """
-    return {
-        "field_name": entry["name"],
-        "field_uuid": entry["uuid"],
-        "units": "um",
-        "reference_frame": "scanimage_scan_center",
-        "center_xy": entry["center_xy_um"],
-        "size_xy": entry["size_xy_um"],
-        "microns_per_unit": 1.0,
-        "affine": None,
-    }
+            # Geometry keys are named as in these entries; upstream centers are relative to the scan center.
+            self.geometry = {"reference_frame": "scanimage_scan_center", **entry}
 
 
 def read_scan_image_multi_roi_fields(file_path: str | Path, channel_name: str | None = None) -> list[BaseImaging]:
