@@ -1,6 +1,9 @@
+import warnings
+
 import numpy as np
 import pytest
 
+from photon_mosaic.core import load
 from photon_mosaic.core.baseimaging import BaseImaging
 from photon_mosaic.core.generators import generate_random_imaging
 
@@ -230,3 +233,72 @@ def test_generate_random_imaging_multiplane_has_expected_plane_dimension_and_sel
     sel = imaging.get_series(plane_ids=[1])
     assert sel.shape == (n, h, w, 1)
     np.all(sel[..., 0] == full[..., 1])
+
+
+def test_geometry_defaults_to_none():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    assert imaging.geometry is None
+
+
+GEOMETRY = {
+    "roi_index": 0,
+    "name": "A",
+    "uuid": "U",
+    "reference_frame": "scan_center",
+    "center_xy_um": [1.0, 2.0],
+    "size_xy_um": [3.0, 4.0],
+}
+
+
+def test_geometry_accepts_roiextractors_keys_without_warning():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        imaging.geometry = GEOMETRY
+
+    assert imaging.geometry == GEOMETRY
+
+
+def test_geometry_set_and_get():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    imaging.geometry = GEOMETRY
+
+    assert imaging.geometry == GEOMETRY
+    # Placement shows up in the repr only when geometry is set.
+    assert "center_xy_um=[1.0, 2.0]" in repr(imaging)
+
+    imaging.geometry = None
+    assert imaging.geometry is None
+    assert "geometry" not in repr(imaging)
+
+
+def test_geometry_converts_to_json_types():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    imaging.geometry = {"center_xy_um": (1.0, 2.0), "size_xy_um": np.array([3.0, 4.0])}
+
+    # Tuples and arrays are stored as lists, matching what a save / load round trip returns.
+    assert imaging.geometry == {"center_xy_um": [1.0, 2.0], "size_xy_um": [3.0, 4.0]}
+
+
+@pytest.mark.parametrize("format, name", [("binary", "imaging"), ("zarr", "imaging.zarr")])
+def test_geometry_survives_save_and_load(tmp_path, format, name):
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    imaging.geometry = GEOMETRY
+    imaging.save(format=format, folder=tmp_path / name)
+
+    assert load(tmp_path / name).geometry == GEOMETRY
+
+
+def test_geometry_warns_on_unknown_key_but_stores_it():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    with pytest.warns(UserWarning, match="cnter_xy"):
+        imaging.geometry = {"cnter_xy": [1.0, 2.0]}
+
+    # The dict stays free-form: the typo is flagged, not rejected.
+    assert imaging.geometry == {"cnter_xy": [1.0, 2.0]}
+
+
+def test_geometry_rejects_non_dict():
+    imaging = generate_random_imaging(num_frames=5, height=6, width=7, sampling_frequency=10.0, seed=0)
+    with pytest.raises(TypeError, match="geometry must be a dict or None"):
+        imaging.geometry = ["not", "a", "dict"]

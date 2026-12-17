@@ -416,7 +416,8 @@ class RoiAnalyzer:
         # Save imaging provenance
         relative_to = folder if not remote else None
         if imaging is not None:
-            rec_dict = imaging.to_dict(relative_to=relative_to, recursive=True)
+            # Keep annotations (e.g. geometry), as the binary-folder format's `dump` does.
+            rec_dict = imaging.to_dict(include_annotations=True, relative_to=relative_to, recursive=True)
             if imaging.check_serializability("json"):
                 write_json_array(zarr_root, "imaging", check_json(rec_dict))
             elif imaging.check_serializability("pickle"):

@@ -1,12 +1,24 @@
+import warnings
 from math import prod
 
 import numpy as np
 from numpy.typing import ArrayLike, DTypeLike
 from spikeinterface.core.base import BaseExtractor
-from spikeinterface.core.core_tools import convert_bytes_to_str, convert_seconds_to_str
+from spikeinterface.core.core_tools import check_json, convert_bytes_to_str, convert_seconds_to_str
 from spikeinterface.core.job_tools import split_job_kwargs
 from spikeinterface.core.time_series import TimeSeries, TimeSeriesSegment
 from spikeinterface.core.time_series_tools import get_chunks
+
+# Conventional keys of `BaseImaging.geometry`, named as in roiextractors' `get_available_rois` entries;
+# that property's docstring gives their meaning.
+GEOMETRY_KEYS = (
+    "roi_index",
+    "name",
+    "uuid",
+    "reference_frame",
+    "center_xy_um",
+    "size_xy_um",
+)
 
 
 class BaseImaging(BaseExtractor, TimeSeries):
@@ -76,7 +88,7 @@ class BaseImaging(BaseExtractor, TimeSeries):
 
         # Format shape string based on whether data is volumetric or not
         shape_repr = f"{shape[0]} rows x {shape[1]} columns "
-        return (
+        header = (
             f"{name}:\n"
             f"{sampling_frequency_repr} - "
             f"{self.get_num_epochs()} epochs - "
@@ -85,6 +97,14 @@ class BaseImaging(BaseExtractor, TimeSeries):
             f"{dtype} dtype - "
             f"{memory_repr}"
         )
+        # Show placement only for fields that carry geometry (multi-field acquisitions).
+        geometry = self.geometry
+        if geometry is not None:
+            header += (
+                f"\n  geometry: name={geometry.get('name')!r} center_xy_um={geometry.get('center_xy_um')} "
+                f"size_xy_um={geometry.get('size_xy_um')}"
+            )
+        return header
 
     def __repr__(self):
         return self._repr_header()
@@ -133,6 +153,60 @@ class BaseImaging(BaseExtractor, TimeSeries):
             The shape of the images as (height, width).
         """
         return self._shape
+
+    @property
+    def geometry(self) -> dict | None:
+        """Optional lateral placement of this imaging field in a reference space.
+
+        A free-form dictionary, or ``None`` when unknown. It is populated for multi-field (e.g. mesoscope)
+        acquisitions, where each field is an independent :class:`BaseImaging` with its own pixel grid and
+        position; a plain single-field imaging leaves it ``None`` and is unaffected. The placement applies
+        to all planes of the field. Depth is not stored here: it belongs to the field's own plane axis, set
+        as a per-plane ``z`` property.
+
+        Stored as the SpikeInterface annotation ``"geometry"``, so it travels through save / load with
+        the extractor. Values are converted to JSON types on assignment (arrays and tuples become lists).
+        Reads return a copy, so mutating the returned dict in place does not persist; assign a new dict
+        instead.
+
+        Coordinates are ``(x, y)``: x runs along the columns (width), y along the rows (height).
+        Conventional keys (``GEOMETRY_KEYS``), all optional. Any other key is stored too, but triggers a
+        warning, to catch typos:
+
+        - ``roi_index`` (int): position of the field on the page of a multi-field acquisition, from 0.
+        - ``name`` (str): name of the field; not guaranteed to be unique.
+        - ``uuid`` (str): identifier of the field, unique within a file.
+        - ``reference_frame`` (str): name of the reference space; placements are only comparable
+          within the same frame.
+        - ``center_xy_um`` ([x, y]): center of the field, in micrometers.
+        - ``size_xy_um`` ([width, height]): extent of the field, in micrometers.
+
+        The names follow the entries of roiextractors' ``get_available_rois``, so such an entry can be
+        stored unchanged.
+
+        Returns
+        -------
+        dict | None
+            The geometry dictionary, or None if unset.
+        """
+        return self.get_annotation("geometry")
+
+    @geometry.setter
+    def geometry(self, value: dict | None) -> None:
+        """Set the geometry dictionary (stored as the ``"geometry"`` annotation); accepts a dict or None.
+
+        Warns, without rejecting, on keys outside ``GEOMETRY_KEYS``.
+        """
+        if value is not None and not isinstance(value, dict):
+            raise TypeError(f"geometry must be a dict or None, got {type(value).__name__}")
+        if value is not None:
+            # Keys stay free-form, so a typo is flagged rather than rejected.
+            unknown_keys = [key for key in value if key not in GEOMETRY_KEYS]
+            if unknown_keys:
+                warnings.warn(f"Unknown geometry key(s) {unknown_keys}; conventional keys are {list(GEOMETRY_KEYS)}")
+            # Convert to JSON types now, so a non-serializable value fails here rather than at save time.
+            value = check_json(value)
+        self.set_annotation("geometry", value, overwrite=True)
 
     @property
     def plane_ids(self):
