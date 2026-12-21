@@ -1,6 +1,7 @@
 import importlib.metadata
 import logging
 import time
+from pathlib import Path
 from typing import Annotated, Any, Sequence
 
 import numpy as np
@@ -98,7 +99,11 @@ class Suite2pSegmentationSettings(BaseSettings):
     cellprob_threshold: float = Field(default=0.0, description="Cellpose: cell probability threshold.")
     cellpose_params: dict[str, Any] | None = Field(default=None, description="Cellpose: extra arguments to model.eval.")
     cellpose_model: str = Field(
-        default="cpsam", description="Must be 'cpsam': suite2p 1.1.0 ignores it and always loads cpsam."
+        default="cpsam_v2",
+        description=(
+            "Cellpose: pretrained model. A built-in name ('cpsam_v2', 'cpsam', ...; downloaded on first "
+            "use), the name of a model added in the Cellpose GUI, or the path to a trained model file."
+        ),
     )
     chan2_threshold: float = Field(default=0.25, description="Must be 0.25: chan2 detection is not supported.")
     cellpose_chan2: bool = Field(default=False, description="Must be False: chan2 detection is not supported.")
@@ -110,6 +115,24 @@ class Suite2pSegmentationSettings(BaseSettings):
     @classmethod
     def lowercase_algorithm(cls, v: str) -> str:
         return v.lower()
+
+    @field_validator("cellpose_model")
+    @classmethod
+    def known_cellpose_model(cls, v: str) -> str:
+        """Refuse a model Cellpose cannot find: it would warn and load cpsam_v2 instead."""
+        try:
+            from cellpose.models import MODEL_NAMES, get_user_models  # noqa: PLC0415
+        except ImportError:
+            return v  # cellpose not installed: detection falls back to sparsery
+        if v in MODEL_NAMES or v in get_user_models():
+            return v
+        path = Path(v).expanduser()
+        if path.is_file():
+            return str(path.resolve())  # Cellpose does not expand ~
+        raise ValueError(
+            f"cellpose_model {v!r} is not a Cellpose model name {MODEL_NAMES}, a model added in the "
+            "Cellpose GUI, or an existing model file"
+        )
 
     @classmethod
     def settings_customise_sources(
@@ -124,7 +147,7 @@ class Suite2pSegmentationSettings(BaseSettings):
         return init_settings, env_settings, own_dotenv, file_secret_settings
 
 
-_UNSUPPORTED = ("cellpose_model", "chan2_threshold", "cellpose_chan2", "cellpose_params_chan2")
+_UNSUPPORTED = ("chan2_threshold", "cellpose_chan2", "cellpose_params_chan2")
 
 
 def _read_plane_range(
@@ -234,7 +257,7 @@ def _detect_rois_from_mov(
     Replaces :func:`suite2p.detection.detect.detection_wrapper` with a
     direct dispatch onto the algorithm-specific entry points
     (``sparsedetect.sparsery``, ``sourcery.sourcery``, or
-    ``anatomical.select_rois``) so each backend's settings are wired
+    ``anatomical.roi_detect``) so each backend's settings are wired
     explicitly. Returns the post-:func:`roi_stats` stat list with pixel
     coordinates already shifted back to the full image.
     """
@@ -262,17 +285,7 @@ def _detect_rois_from_mov(
         )
 
     if use_cellpose:
-        _, raw_stat = anatomical.select_rois(
-            meanImg,
-            max_proj,
-            settings={
-                "img": cfg.cellpose_img,
-                "params": cfg.cellpose_params,
-                **cfg.model_dump(include={"highpass_spatial", "flow_threshold", "cellprob_threshold"}),
-            },
-            diameter=diameter,
-            device=device,
-        )
+        raw_stat = _cellpose_rois(meanImg, max_proj, cfg=cfg, diameter=diameter, device=device)
     else:
         algo = "sparsery" if cfg.algorithm == "cellpose" else cfg.algorithm
         sdmov = utils.standard_deviation_over_time(mov, batch_size=1000)
@@ -323,6 +336,53 @@ def _detect_rois_from_mov(
             median=use_cellpose,
         )
     )
+
+
+def _cellpose_rois(
+    mean_img: NDArray,
+    max_proj: NDArray,
+    *,
+    cfg: Suite2pSegmentationSettings,
+    diameter: NDArray,
+    device: Any,
+) -> NDArray:
+    """Cellpose detection, as :func:`suite2p.detection.anatomical.select_rois`.
+
+    suite2p 1.1.0's ``select_rois`` never passes a model to ``roi_detect``,
+    which then always loads ``cpsam``; this copies its image preparation
+    and calls ``roi_detect`` with ``cfg.cellpose_model``.
+    """
+    from cellpose.transforms import normalize99  # noqa: PLC0415
+    from scipy.ndimage import gaussian_filter  # noqa: PLC0415
+    from suite2p.detection import anatomical  # noqa: PLC0415
+
+    if cfg.cellpose_img == "max_proj / meanImg":
+        img = np.log(np.maximum(1e-3, max_proj / np.maximum(1e-3, mean_img)))
+        weights = max_proj
+    elif cfg.cellpose_img == "meanImg":
+        img = mean_img
+        lo, hi = np.percentile(mean_img, 1), np.percentile(mean_img, 99)
+        weights = 0.1 + np.clip((mean_img - lo) / (hi - lo), 0, 1)
+    else:
+        img = max_proj.copy()
+        weights = max_proj
+
+    if cfg.highpass_spatial:
+        img = np.clip(normalize99(img), 0, 1)
+        img -= gaussian_filter(img, diameter[1] * cfg.highpass_spatial)
+        img -= gaussian_filter(img, diameter[1] * cfg.highpass_spatial)
+
+    masks = anatomical.roi_detect(
+        img,
+        diameter=diameter,
+        settings={
+            "params": cfg.cellpose_params,
+            **cfg.model_dump(include={"flow_threshold", "cellprob_threshold"}),
+        },
+        pretrained_model=cfg.cellpose_model,
+        device=device,
+    )[0]
+    return anatomical.masks_to_stats(masks, weights)
 
 
 @register_segmentation_class

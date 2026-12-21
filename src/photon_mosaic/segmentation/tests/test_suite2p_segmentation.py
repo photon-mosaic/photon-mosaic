@@ -286,3 +286,91 @@ class TestDiameter:
     def test_rejects_diameter_below_one(self, diameter):
         with pytest.raises(ValidationError, match="greater than or equal to 1"):
             seg.Suite2pSegmentationSettings(diameter=diameter)
+
+
+class TestCellposeModel:
+    def test_defaults_to_cpsam_v2(self):
+        assert seg.Suite2pSegmentationSettings().cellpose_model == "cpsam_v2"
+
+    @pytest.mark.parametrize("name", ["cpsam_v2", "cpsam"])
+    def test_accepts_known_names(self, name):
+        assert seg.Suite2pSegmentationSettings(cellpose_model=name).cellpose_model == name
+
+    def test_accepts_model_file(self, tmp_path):
+        model = tmp_path / "my_model"
+        model.write_bytes(b"")
+        assert seg.Suite2pSegmentationSettings(cellpose_model=str(model)).cellpose_model == str(model.resolve())
+
+    def test_expands_home_in_model_path(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        (tmp_path / "my_model").write_bytes(b"")
+        settings = seg.Suite2pSegmentationSettings(cellpose_model="~/my_model")
+        assert settings.cellpose_model == str((tmp_path / "my_model").resolve())
+
+    def test_accepts_model_added_in_gui(self, monkeypatch):
+        import cellpose.models
+
+        monkeypatch.setattr(cellpose.models, "get_user_models", lambda: ["my_gui_model"])
+        assert seg.Suite2pSegmentationSettings(cellpose_model="my_gui_model").cellpose_model == "my_gui_model"
+
+    def test_rejects_unknown_name(self):
+        with pytest.raises(ValidationError, match="cellpose_model"):
+            seg.Suite2pSegmentationSettings(cellpose_model="cpsam_v3")
+
+    @staticmethod
+    def _fake_roi_detect(calls):
+        def fake(img, diameter=None, settings=None, pretrained_model=None, device=None, chan2=False):
+            calls.append({"img": img.copy(), "settings": settings, "pretrained_model": pretrained_model})
+            masks = np.zeros(img.shape, dtype=np.int32)
+            masks[2:6, 2:6] = 1
+            masks[10:15, 8:12] = 2
+            return masks, None, 4.0, np.array([4, 4])
+
+        return fake
+
+    @pytest.mark.parametrize("img", ["max_proj / meanImg", "meanImg", "max_proj"])
+    @pytest.mark.parametrize("highpass_spatial", [0.0, 2.0])
+    def test_matches_suite2p_select_rois(self, monkeypatch, img, highpass_spatial):
+        # _cellpose_rois copies select_rois' image preparation; check it stays the same
+        import torch
+        from suite2p.detection import anatomical
+
+        rng = np.random.default_rng(0)
+        mean_img, max_proj = rng.random((2, 20, 24)).astype(np.float32) + 0.5
+        calls = []
+        monkeypatch.setattr(anatomical, "roi_detect", self._fake_roi_detect(calls))
+        cfg = seg.Suite2pSegmentationSettings(
+            algorithm="cellpose", cellpose_img=img, highpass_spatial=highpass_spatial, cellpose_model="cpsam"
+        )
+        diameter = np.array(cfg.diameter, dtype=float)
+
+        ours = seg._cellpose_rois(mean_img, max_proj, cfg=cfg, diameter=diameter, device=torch.device("cpu"))
+        _, theirs = anatomical.select_rois(
+            mean_img,
+            max_proj,
+            settings={"img": img, "params": None, "highpass_spatial": highpass_spatial},
+            diameter=diameter,
+            device=torch.device("cpu"),
+        )
+
+        np.testing.assert_array_equal(calls[0]["img"], calls[1]["img"])
+        assert calls[0]["pretrained_model"] == "cpsam"
+        assert len(ours) == len(theirs) == 2
+        for a, b in zip(ours, theirs, strict=True):
+            for key in ("ypix", "xpix", "lam", "med"):
+                np.testing.assert_array_equal(a[key], b[key])
+
+    def test_model_reaches_roi_detect(self, monkeypatch):
+        from suite2p.detection import anatomical
+
+        _, imaging, _ = generate_imaging_with_rois(
+            num_frames=300, height=64, width=64, num_rois=10, radius_range=(4, 6), seed=0
+        )
+        calls = []
+        monkeypatch.setattr(anatomical, "roi_detect", self._fake_roi_detect(calls))
+        rois = run_segmentation(
+            imaging, method="suite2p", folder=None, algorithm="cellpose", cellpose_params={"bsize": 256}
+        )
+        assert calls[0]["pretrained_model"] == "cpsam_v2"
+        assert calls[0]["settings"]["params"] == {"bsize": 256}
+        assert rois.get_num_rois() > 0
